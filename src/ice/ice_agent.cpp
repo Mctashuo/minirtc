@@ -14,8 +14,10 @@
 #include "ice_server_resolver.h"
 #include "ice_utils.h"
 #include "log.h"
+#include "network_proxy.h"
 #include "nice/interfaces.h"
 #include "nice/punch.h"
+#include "punch_budget.h"
 
 // Keep g_networking_init's Windows resolver macros out of public headers.
 #include <gio/gnetworking.h>
@@ -27,6 +29,14 @@ namespace minirtc {
 namespace {
 
 constexpr int64_t kPunchTriggerDelayMs = 250;
+
+bool LateChecksEnabled() {
+  static const bool enabled = [] {
+    const char* value = std::getenv("MINIRTC_ICE_LATE_CHECKS");
+    return !value || std::string_view(value) == "1";
+  }();
+  return enabled;
+}
 
 struct UdpPortRange {
   uint16_t first;
@@ -50,17 +60,19 @@ std::optional<UdpPortRange> ParseUdpPortRange(std::string_view text) {
   return ports;
 }
 
-void PreferUnscopedLocalAddresses(NiceAgent* agent) {
+uint64_t PreferUnscopedLocalAddresses(NiceAgent* agent, bool cache_paths) {
   // Signaled candidates do not identify the peer's local interface/zone.
   // Link-local pairs can pass initial checks but lose the reverse data or
   // consent path on multi-interface hosts. Keep scoped IPv6 in direct_policy;
   // ordinary signaling uses IPv4/global/ULA addresses when they are available.
   GList* interfaces = nice_interfaces_get_local_ips(FALSE);
   std::vector<NiceAddress> addresses;
+  std::vector<std::string> network;
   size_t link_local_count = 0;
   for (GList* item = interfaces; item; item = item->next) {
     NiceAddress address{};
     if (!nice_address_set_from_string(&address, static_cast<const char*>(item->data))) continue;
+    if (cache_paths) network.emplace_back(static_cast<const char*>(item->data));
     if (nice_address_ip_version(&address) == 6 && nice_address_is_linklocal(&address)) {
       ++link_local_count;
     } else {
@@ -68,11 +80,14 @@ void PreferUnscopedLocalAddresses(NiceAgent* agent) {
     }
   }
   g_list_free_full(interfaces, g_free);
+  const uint64_t epoch =
+      cache_paths ? IcePathCache::Shared().ObserveNetwork(std::move(network)) : 0;
   // Preserve the existing gather behavior on link-local-only networks.
-  if (!link_local_count || addresses.empty()) return;
+  if (!link_local_count || addresses.empty()) return epoch;
   for (auto& address : addresses) nice_agent_add_local_address(agent, &address);
   LOG_INFO("ICE local address policy: excluded {} IPv6 link-local addresses; retained {} addresses",
            link_local_count, addresses.size());
+  return epoch;
 }
 
 bool AddTurnRelay(NiceAgent* agent, guint stream_id, const std::string& address,
@@ -112,7 +127,8 @@ static int DtlsVerifyCallback(X509_STORE_CTX* ctx, void* arg) {
 IceAgent::IceAgent(bool offer_peer, bool use_trickle_ice, bool use_reliable_ice,
                    MiniRtcTurnMode turn_mode, bool enable_srtp,
                    const IceServerConfiguration& ice_config,
-                   const DirectIcePolicy& direct_policy)
+                   const DirectIcePolicy& direct_policy,
+                   IcePathCache::Peers peers)
     : use_trickle_ice_(use_trickle_ice),
       use_reliable_ice_(use_reliable_ice),
       turn_mode_(turn_mode),
@@ -120,6 +136,7 @@ IceAgent::IceAgent(bool offer_peer, bool use_trickle_ice, bool use_reliable_ice,
       ice_config_(ice_config),
       direct_policy_(direct_policy),
       controlling_(offer_peer),
+      peers_(std::move(peers)),
       punch_offer_peer_(offer_peer) {}
 
 IceAgent::~IceAgent() {
@@ -160,7 +177,7 @@ int IceAgent::CreateIceAgent(nice_cb_state_changed_t on_state_changed,
   if (direct_policy_.enabled() &&
       (!IsDirectAddressPair(direct_policy_.local_address,
                             direct_policy_.remote_address) ||
-       use_reliable_ice_ || turn_mode_ != MiniRtcTurnMode::MiniRtcTurnDisabled ||
+       use_reliable_ice_ || turn_mode_ != MiniRtcTurnDisabled ||
        !enable_srtp_))
     return -1;
   if (nice_thread_.joinable() || nice_inited_) {
@@ -194,11 +211,19 @@ int IceAgent::CreateIceAgent(nice_cb_state_changed_t on_state_changed,
   send_disabled_.store(false);
   p2p_enhancement_enabled_.store(false);
   relay_selected_ms_ = 0;
+  network_epoch_ = 0;
+  path_history_ = {};
+  last_direct_path_.reset();
+  history_hint_used_ = false;
+  gather_start_ms_ = 0;
+  direct_ready_ms_ = -1;
   punch_log_id_ = 0;
   punch_early_control_seen_ = false;
   punch_remote_supported_ = false;
   punch_retry_supported_ = false;
   punch_stable_pair_supported_ = false;
+  late_check_supported_ = false;
+  late_check_slot_ = 0;
   punch_negotiated_once_ = false;
   punch_mapping_updated_ = false;
   punch_attempted_ = false;
@@ -336,7 +361,13 @@ int IceAgent::CreateIceAgent(nice_cb_state_changed_t on_state_changed,
                    "direct-peer-address", direct_policy_.remote_address.c_str(),
                    nullptr);
     } else {
-      PreferUnscopedLocalAddresses(agent);
+      const char* cache = std::getenv("MINIRTC_ICE_PATH_CACHE");
+      const bool cache_paths =
+          (!cache || std::string_view(cache) == "1") &&
+          !peers_.local.empty() && !peers_.remote.empty() &&
+          !ice_config_.proxy && !use_reliable_ice_ &&
+          !MiniRtcIsRelayOnly(turn_mode_);
+      network_epoch_ = PreferUnscopedLocalAddresses(agent, cache_paths);
     }
 
     // Allow room for multi-interface candidates and promoted punch sockets.
@@ -526,7 +557,21 @@ int IceAgent::CreateIceAgent(nice_cb_state_changed_t on_state_changed,
 gboolean IceAgent::CloseNiceAgentStatic(gpointer data) {
   auto* self = static_cast<IceAgent*>(data);
   NiceAgent* agent = self->agent_.load();
+  // A long, healthy session is still recent at disconnect.
+  self->RememberDirectPath();
+  // Only count a miss after an actual check and a usable authenticated
+  // session. Short cancellations and handshake failures are inconclusive.
+  if (self->network_epoch_ && self->dtls_peer_verified_ && !self->dtls_failed_ &&
+      agent && self->stream_id_ &&
+      (self->last_direct_path_ ||
+       g_get_monotonic_time() / 1000 - self->gather_start_ms_.load() >= 30000) &&
+      nice_agent_get_component_state(agent, self->stream_id_, 1) ==
+          NICE_COMPONENT_STATE_READY) {
+    self->history_hint_used_ =
+        nice_agent_used_path_hint(agent, self->stream_id_, 1);
+  }
   self->StopPunch();
+  self->CancelLateCheck();
   self->dtls_timer_.Stop();
 
   if (self->nice_inited_.load() && agent != nullptr &&
@@ -585,6 +630,11 @@ int IceAgent::DestroyIceAgent() {
 
   if (nice_thread_.joinable()) {
     nice_thread_.join();
+  }
+
+  if (network_epoch_ && (last_direct_path_ || history_hint_used_)) {
+    path_history_.Finish(peers_, network_epoch_, last_direct_path_,
+                         history_hint_used_, g_get_real_time() / 1000);
   }
 
   // Destroy the agent while its private context is still alive so any
@@ -685,6 +735,8 @@ std::string IceAgent::GenerateLocalSdp() {
                   kUdpPunchStablePairAttribute + "\r\n" +
                   kUdpPunchFingerprintAttribute + "sha-256 " +
                   dtls_fingerprint_ + "\r\n";
+    if (!ice_config_.proxy && LateChecksEnabled())
+      local_sdp_ += std::string(kLateCheckAttribute) + "\r\n";
   }
   return local_sdp_;
 }
@@ -695,7 +747,7 @@ bool IceAgent::CanAdvertiseUdpPunch() const {
   return agent && !destroyed_ &&
          PunchEligible(punch_config_, PunchPlatformSupported(),
                        nice_agent_punch_get_v1_abi(), use_reliable_ice_,
-                       turn_mode_ == MiniRtcTurnMode::MiniRtcTurnAutoUdpTcp, n_components_) &&
+                       turn_mode_ == MiniRtcTurnAutoUdpTcp, n_components_) &&
          g_object_class_find_property(G_OBJECT_GET_CLASS(agent),
                                       "relay-upgrade-timeout") &&
          g_object_class_find_property(G_OBJECT_GET_CLASS(agent),
@@ -803,15 +855,18 @@ int IceAgent::SetRemoteSdp(const std::string& remote_sdp) {
       punch_remote_supported_ && SupportsUdpPunchRetry(remote_sdp);
   punch_stable_pair_supported_ =
       punch_retry_supported_ && SupportsUdpPunchStablePair(remote_sdp);
+  late_check_supported_ = punch_remote_supported_ && !ice_config_.proxy &&
+                          LateChecksEnabled() && SupportsLateCheck(remote_sdp);
   LOG_DEBUG(
       "ICE punch session={:016x} event=negotiated sdp_role={} "
       "upgrade_window_ms={} peer_upgrade={} forced_relay={} reliable={} "
-      "local_support={} peer_support={} enabled={} retry={} stable_pair={}",
+      "local_support={} peer_support={} enabled={} retry={} stable_pair={} "
+      "late_check={}",
       log_id, punch_offer_peer_ ? "offer" : "answer", upgrade ? 30000 : 0,
       SupportsRelayUpgrade(remote_sdp), MiniRtcIsRelayOnly(turn_mode_),
       use_reliable_ice_, local_punch, peer_punch,
       punch_remote_supported_.load(), punch_retry_supported_.load(),
-      punch_stable_pair_supported_.load());
+      punch_stable_pair_supported_.load(), late_check_supported_.load());
   int ret = nice_agent_parse_remote_sdp(agent_, fingerprints->sdp.c_str());
   if (ret >= 0) {
     if (punch_remote_ufrag_.empty()) punch_remote_ufrag_ = remote_ufrag;
@@ -822,6 +877,7 @@ int IceAgent::SetRemoteSdp(const std::string& remote_sdp) {
     punch_remote_supported_ = false;
     punch_retry_supported_ = false;
     punch_stable_pair_supported_ = false;
+    late_check_supported_ = false;
     LOG_ERROR("Failed to parse remote SDP");
     return -1;
   }
@@ -1037,6 +1093,53 @@ int IceAgent::SetRemoteCandidateGatheringDone() {
   return 0;
 }
 
+void IceAgent::ApplyPathHint() {
+  if (!network_epoch_) return;
+  const auto now = g_get_real_time() / 1000;
+  auto last = IcePathCache::Shared().Lookup(peers_, network_epoch_, now);
+  // Prefer a recent exact match. Beyond five minutes the in-memory entry
+  // would only rank checks, so consult local port history first.
+  if (!last || IcePathCache::Preference(now - last->last_used_ms) == NICE_PATH_RANK) {
+    auto path = path_history_.Lookup(peers_, network_epoch_, now);
+    if (path && nice_agent_set_direct_path_hint(
+                    agent_, stream_id_, NICE_COMPONENT_TYPE_RTP, &*path,
+                    NICE_PATH_HISTORY)) {
+      LOG_DEBUG("ICE path history hit reuse_port={}",
+                nice_address_get_port(&path->base) != 0);
+      return;
+    }
+  }
+  if (!last) return;
+  if (nice_interfaces_get_if_index_by_addr(&last->path.base) !=
+      last->interface_index)
+    return;
+  const auto age = now - last->last_used_ms;
+  const auto preference = IcePathCache::Preference(age);
+  if (nice_agent_set_direct_path_hint(agent_, stream_id_, NICE_COMPONENT_TYPE_RTP,
+                                      &last->path, preference)) {
+    LOG_DEBUG("ICE reconnect hint age_ms={} reuse_port={} previous_direct_ms={}",
+              age, preference >= NICE_PATH_REUSE, last->connected_ms);
+  }
+}
+
+void IceAgent::RememberDirectPath() {
+  if (!network_epoch_ || !dtls_peer_verified_ || dtls_failed_ || !agent_)
+    return;
+  NiceDirectPath path{};
+  if (!nice_agent_get_direct_path(agent_, stream_id_, NICE_COMPONENT_TYPE_RTP,
+                                  &path))
+    return;
+  const unsigned index = nice_interfaces_get_if_index_by_addr(&path.base);
+  if (!index) return;
+  if (direct_ready_ms_ < 0) {
+    direct_ready_ms_ = g_get_monotonic_time() / 1000 - gather_start_ms_.load();
+    LOG_DEBUG("ICE authenticated direct path ready_ms={}", direct_ready_ms_);
+  }
+  last_direct_path_ = IcePathCache::Entry{
+      path, index, direct_ready_ms_, g_get_real_time() / 1000};
+  IcePathCache::Shared().Store(peers_, network_epoch_, *last_direct_path_);
+}
+
 int IceAgent::GatherCandidates() {
   if (!nice_inited_) {
     LOG_ERROR("Nice agent has not been initialized");
@@ -1053,6 +1156,10 @@ int IceAgent::GatherCandidates() {
     return -1;
   }
 
+  int64_t not_started = 0;
+  if (gather_start_ms_.compare_exchange_strong(
+          not_started, g_get_monotonic_time() / 1000))
+    ApplyPathHint();
   if (!nice_agent_gather_candidates(agent_, stream_id_)) {
     LOG_ERROR("Failed to start candidate gathering");
     if (direct_policy_.enabled() && direct_error_)
@@ -1659,10 +1766,14 @@ void IceAgent::OnNiceStateChanged(guint stream_id, guint component_id,
   // Late ICE state changes must not revive a failed DTLS connection.
   if (dtls_failed_) return;
   if (state == NICE_COMPONENT_STATE_FAILED) {
+    CancelLateCheck();
     dtls_failed_ = true;
     dtls_timer_.Stop();
   }
-  if (state == NICE_COMPONENT_STATE_READY) MaybeStartPunch();
+  if (state == NICE_COMPONENT_STATE_READY) {
+    RememberDirectPath();
+    MaybeStartPunch();
+  }
   if (on_state_changed_) {
     on_state_changed_(agent_, stream_id, component_id, state, user_ptr_);
   }
@@ -1687,6 +1798,7 @@ bool IceAgent::CompleteDtlsHandshake() {
   dtls_peer_verified_ = true;
   dtls_handshake_done_ = true;
   dtls_timer_.Stop();
+  RememberDirectPath();
   MaybeStartPunch();
   LOG_INFO("DTLS peer fingerprint verified");
   if (on_cb_dtls_done_) on_cb_dtls_done_(user_ptr_);
@@ -1705,14 +1817,20 @@ void IceAgent::OnNiceSelectedPairStatic(NiceAgent* agent, guint stream,
        remote = std::string(remote ? remote : "")] {
         if (stream == self->stream_id_ && component == NICE_COMPONENT_TYPE_RTP) {
           NiceCandidate *selected_local = nullptr, *selected_remote = nullptr;
-          if (!self->relay_selected_ms_ &&
-              nice_agent_get_selected_pair(agent, stream, component,
+          if (nice_agent_get_selected_pair(agent, stream, component,
                                            &selected_local, &selected_remote) &&
-              selected_local && selected_remote &&
-              (selected_local->type == NICE_CANDIDATE_TYPE_RELAYED ||
-               selected_remote->type == NICE_CANDIDATE_TYPE_RELAYED)) {
-            // Start the trigger delay at relay selection, before READY/DTLS finish.
-            self->relay_selected_ms_ = g_get_monotonic_time() / 1000;
+              selected_local && selected_remote) {
+            const bool relay =
+                selected_local->type == NICE_CANDIDATE_TYPE_RELAYED ||
+                selected_remote->type == NICE_CANDIDATE_TYPE_RELAYED;
+            if (!relay) {
+              self->CancelLateCheck();
+              self->RememberDirectPath();
+            } else if (!self->relay_selected_ms_) {
+              // Anchor all timers to first relay selection, never to a recheck.
+              self->relay_selected_ms_ = g_get_monotonic_time() / 1000;
+              self->ScheduleLateCheck();
+            }
           }
           self->MaybeStartDtls();
         }
@@ -1720,6 +1838,55 @@ void IceAgent::OnNiceSelectedPairStatic(NiceAgent* agent, guint stream,
           self->on_new_selected_pair_(agent, stream, component, local.c_str(),
                                       remote.c_str(), self->user_ptr_);
       });
+}
+
+void IceAgent::ScheduleLateCheck() {
+  if (!late_check_supported_ || late_check_source_ || late_check_slot_ >= 2 ||
+      destroyed_ || send_disabled_)
+    return;
+  // Both peers have the same ordered ICE generation. Spread different
+  // sessions out without any synchronization traffic over TURN or signaling.
+  const int64_t offset = late_check_slot_ == 0 ? 60000 : 180000;
+  const int64_t jitter = punch_log_id_.load() % 5001;
+  late_check_source_ = g_timeout_source_new(0);
+  g_source_set_ready_time(late_check_source_,
+                          (relay_selected_ms_ + offset + jitter) * 1000);
+  g_source_set_callback(late_check_source_, LateCheckStatic, this, nullptr);
+  g_source_attach(late_check_source_, gcontext_);
+}
+
+void IceAgent::CancelLateCheck() {
+  if (!late_check_source_) return;
+  g_source_destroy(late_check_source_);
+  g_source_unref(late_check_source_);
+  late_check_source_ = nullptr;
+}
+
+gboolean IceAgent::LateCheckStatic(gpointer data) {
+  auto* self = static_cast<IceAgent*>(data);
+  const auto due = g_source_get_ready_time(self->late_check_source_);
+  g_source_unref(self->late_check_source_);
+  self->late_check_source_ = nullptr;
+  const unsigned slot = ++self->late_check_slot_;
+  if (!self->late_check_supported_ || !self->dtls_peer_verified_ ||
+      self->dtls_failed_ || self->destroyed_ || self->send_disabled_)
+    return G_SOURCE_REMOVE;
+  // Do not replay missed timers after resume. Leave the original upgrade
+  // deadline, punch runtime, TURN allocation and media path untouched.
+  const auto now = g_get_monotonic_time();
+  const auto session = self->punch_log_id_.load();
+  if (now - due <= 5 * G_USEC_PER_SEC &&
+      PunchProcessBudget::Shared().ReserveDirectCheck(session, now / 1000)) {
+    const auto pairs =
+        nice_agent_recheck_direct(self->agent_, self->stream_id_, 1, slot > 1);
+    LOG_DEBUG("ICE late check session={:016x} slot={} pairs={}",
+              session, slot, pairs);
+  } else {
+    LOG_DEBUG("ICE late check session={:016x} slot={} skipped=late-or-busy",
+              session, slot);
+  }
+  self->ScheduleLateCheck();
+  return G_SOURCE_REMOVE;
 }
 
 void IceAgent::MaybeStartPunch() {

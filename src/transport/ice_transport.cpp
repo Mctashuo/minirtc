@@ -357,7 +357,9 @@ int IceTransport::InitIceTransmission(
   using_network_proxy_ = static_cast<bool>(ice_config.proxy);
   ice_agent_ = std::make_unique<IceAgent>(
       offer_peer_, use_trickle_ice_, use_reliable_ice_, turn_mode_,
-      enable_srtp_, ice_config, direct_policy_);
+      enable_srtp_, ice_config, direct_policy_,
+      IcePathCache::Peers{user_id_, remote_user_id_, ice_config.path_cache_scope,
+                          ice_config.path_cache_directory});
 
   ice_io_statistics_ = std::make_unique<IOStatistics>(
       [this](const IOStatistics::NetTrafficStats& net_traffic_stats) {
@@ -628,7 +630,7 @@ void IceTransport::OnNewSelectedPair(NiceAgent* agent, guint stream_id,
     ice_transport_controller_->ResetTransportClockOffset();
     ice_transport_controller_->SetRelayPath(relay, host_direct);
   }
-  MiniRtcNetTrafficStats net_traffic_stats{};
+  auto net_traffic_stats = MiniRtcEmptyNetTrafficStats();
   net_traffic_stats.srtp_active = ice_transport_controller_ &&
                                 ice_transport_controller_->IsSrtpActive();
 

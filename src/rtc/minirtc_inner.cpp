@@ -1,15 +1,17 @@
+#define MINIRTC_TURN_INLINE
 #include "minirtc_inner.h"
 #include "video_frame_rate.h"
 
 #include <cstring>
 #include <future>
-#include <iostream>
+#include <memory>
 #include <nlohmann/json.hpp>
 
 #include "ice_agent.h"
 #include "log.h"
 #include "minirtc.h"
 #include "native_video_frame.h"
+#include "network_proxy.h"
 #include "ws_client.h"
 
 using nlohmann::json;
@@ -17,8 +19,8 @@ using nlohmann::json;
 namespace {
 
 bool IsValidDesktopEncodingMode(MiniRtcDesktopEncodingMode mode) {
-  return mode == MiniRtcDesktopEncodingMode::LowLoad ||
-         mode == MiniRtcDesktopEncodingMode::EncoderDefault;
+  return mode == MiniRtcDesktopEncodingModeLowLoad ||
+         mode == MiniRtcDesktopEncodingModeEncoderDefault;
 }
 
 bool IsValidAudioFrameInput(const MiniRtcAudioFrame* audio_frame) {
@@ -34,16 +36,16 @@ MiniRtcPeerPtr* MiniRtcCreatePeer(const MiniRtcParams* params) {
 MiniRtcPeerPtr* MiniRtcCreatePeerWithLogDirectory(const MiniRtcParams* params,
                                                  const char* log_directory) {
   return MiniRtcCreatePeerWithVideoCodec(params, log_directory,
-      params && params->av1_encoding ? MiniRtcVideoCodec::AV1 : MiniRtcVideoCodec::H264);
+      params && params->av1_encoding ? MiniRtcVideoCodecAV1 : MiniRtcVideoCodecH264);
 }
 
 MiniRtcPeerPtr* MiniRtcCreatePeerWithVideoCodec(const MiniRtcParams* params,
-    const char* log_directory, MiniRtcVideoCodec codec) {
-  if (codec > MiniRtcVideoCodec::H264Only) return nullptr;
-  if (!params) {
-    std::cerr << "Params is null" << std::endl;
+    const char* log_directory, MiniRtcVideoCodec codec) try {
+  if (!params || codec > MiniRtcVideoCodecH264Only) return nullptr;
+  const auto terminated = [](const auto& text) { return std::memchr(text, 0, sizeof(text)) != nullptr; };
+  if ((!log_directory && !terminated(params->log_path)) ||
+      !(params->use_cfg_file ? terminated(params->cfg_path) : terminated(params->signal_server_ip)))
     return nullptr;
-  }
 
   if (!params->use_cfg_file && !IsValidDesktopEncodingMode(params->desktop_encoding_mode))
     return nullptr;
@@ -51,12 +53,7 @@ MiniRtcPeerPtr* MiniRtcCreatePeerWithVideoCodec(const MiniRtcParams* params,
   const char* directory = log_directory ? log_directory : params->log_path;
   InitLogger(*directory ? directory : "logs");
 
-  MiniRtcPeerPtr* peer_ptr = new MiniRtcPeerPtr{};
-#ifdef USE_LIBDATACHANNEL_CONNECTION
-  peer_ptr->peer_connection = new DataChannelConnection();
-#else
-  peer_ptr->peer_connection = new PeerConnection();
-#endif
+  auto peer_ptr = std::make_unique<MiniRtcPeerPtr>();
   peer_ptr->pc_params.use_cfg_file = params->use_cfg_file;
   if (params->use_cfg_file) {
     peer_ptr->pc_params.cfg_path = params->cfg_path;
@@ -93,10 +90,17 @@ MiniRtcPeerPtr* MiniRtcCreatePeerWithVideoCodec(const MiniRtcParams* params,
   peer_ptr->pc_params.on_connection_status = params->on_connection_status;
   peer_ptr->pc_params.on_net_status_report = params->on_net_status_report;
 
-  peer_ptr->pc_params.user_id = params->user_id;
+  if (params->user_id) peer_ptr->pc_params.user_id = params->user_id;
   peer_ptr->pc_params.user_data = params->user_data;
 
-  return peer_ptr;
+#ifdef USE_LIBDATACHANNEL_CONNECTION
+  peer_ptr->peer_connection = new DataChannelConnection();
+#else
+  peer_ptr->peer_connection = new PeerConnection();
+#endif
+  return peer_ptr.release();
+} catch (...) {
+  return nullptr;
 }
 
 MiniRtcPeerPtr* MiniRtcCreatePeerWithSignalingProxy(const MiniRtcParams* params,
@@ -106,8 +110,13 @@ MiniRtcPeerPtr* MiniRtcCreatePeerWithSignalingProxy(const MiniRtcParams* params,
                                                normalized, sizeof(normalized)) != 0)
     return nullptr;
   auto* peer = MiniRtcCreatePeerWithVideoCodec(params, log_directory, codec);
-  if (peer) peer->pc_params.signaling_proxy = normalized;
-  return peer;
+  try {
+    if (peer) peer->pc_params.signaling_proxy = normalized;
+    return peer;
+  } catch (...) {
+    MiniRtcDestroyPeer(&peer);
+    return nullptr;
+  }
 }
 
 int MiniRtcCheckNetworkProxy(const MiniRtcNetworkProxy* config, const char* host, int port) {
@@ -146,6 +155,7 @@ MiniRtcPeerPtr* MiniRtcCreatePeerWithNetworkProxy(const MiniRtcParams* params,
 }
 
 void MiniRtcDestroyPeer(MiniRtcPeerPtr** peer_ptr) {
+  if (!peer_ptr || !*peer_ptr) return;
   (*peer_ptr)->peer_connection->Destroy();
   delete (*peer_ptr)->peer_connection;
   (*peer_ptr)->peer_connection = nullptr;
@@ -159,8 +169,11 @@ int MiniRtcInit(MiniRtcPeerPtr* peer_ptr) {
     return -1;
   }
 
-  peer_ptr->peer_connection->Init(peer_ptr->pc_params);
-  return 0;
+  try {
+    return peer_ptr->peer_connection->Init(peer_ptr->pc_params);
+  } catch (...) {
+    return -1;
+  }
 }
 
 int MiniRtcInitDirectPeer(MiniRtcPeerPtr* peer,
@@ -200,15 +213,8 @@ int MiniRtcCloseDirectSession(MiniRtcPeerPtr* peer) {
 
 int MiniRtcJoinConnection(MiniRtcPeerPtr* peer_ptr,
                           const char* transmission_id) {
-  int ret = -1;
-  if (!peer_ptr || !peer_ptr->peer_connection) {
-    LOG_ERROR("Peer connection not created");
-    return -1;
-  }
-
-  ret = peer_ptr->peer_connection->Join(transmission_id);
-  // LOG_INFO("JoinConnection [{}]", transmission_id);
-  return ret;
+  if (!peer_ptr || !peer_ptr->peer_connection || !transmission_id || !*transmission_id) return -1;
+  return peer_ptr->peer_connection->Join(transmission_id);
 }
 
 int MiniRtcStartTrackedJoin(MiniRtcPeerPtr* peer, const char* target,
@@ -220,7 +226,7 @@ int MiniRtcStartTrackedJoin(MiniRtcPeerPtr* peer, const char* target,
 
 MiniRtcJoinProgress MiniRtcPollTrackedJoin(MiniRtcPeerPtr* peer, uint64_t attempt_id) {
   return peer && peer->peer_connection ? peer->peer_connection->PollJoin(attempt_id)
-                                       : MiniRtcJoinProgress::Unknown;
+                                       : MiniRtcJoinProgressUnknown;
 }
 
 void MiniRtcCancelTrackedJoin(MiniRtcPeerPtr* peer, uint64_t attempt_id) {
@@ -232,7 +238,7 @@ int MiniRtcUpdateConnectionSettings(MiniRtcPeerPtr* peer_ptr,
                                     bool av1_encoding,
                                     MiniRtcTurnMode turn_mode) {
   return MiniRtcUpdateConnectionSettingsWithCodec(peer_ptr, hardware_acceleration,
-      av1_encoding ? MiniRtcVideoCodec::AV1 : MiniRtcVideoCodec::H264, turn_mode);
+      av1_encoding ? MiniRtcVideoCodecAV1 : MiniRtcVideoCodecH264, turn_mode);
 }
 
 int MiniRtcUpdateConnectionSettingsWithCodec(MiniRtcPeerPtr* peer_ptr,
@@ -249,19 +255,13 @@ int MiniRtcUpdateConnectionParams(MiniRtcPeerPtr* peer, const MiniRtcConnectionP
       !IsValidDesktopEncodingMode(params->desktop_encoding_mode)) return -1;
   return peer->peer_connection->UpdateConnectionSettings(
       params->hardware_acceleration, params->video_codec, params->turn_mode,
-      params->desktop_encoding_mode == MiniRtcDesktopEncodingMode::LowLoad);
+      params->desktop_encoding_mode == MiniRtcDesktopEncodingModeLowLoad);
 }
 
 int MiniRtcLeaveConnection(MiniRtcPeerPtr* peer_ptr,
                            const char* transmission_id) {
-  if (!peer_ptr || !peer_ptr->peer_connection) {
-    LOG_ERROR("Peer connection not created");
-    return -1;
-  }
-
-  LOG_INFO("LeaveConnection");
-  peer_ptr->peer_connection->Leave(transmission_id);
-  return 0;
+  if (!peer_ptr || !peer_ptr->peer_connection || !transmission_id || !*transmission_id) return -1;
+  return peer_ptr->peer_connection->Leave(transmission_id);
 }
 
 int MiniRtcDisconnectPeerConnection(MiniRtcPeerPtr* peer_ptr,
@@ -276,24 +276,21 @@ int MiniRtcDisconnectPeerConnection(MiniRtcPeerPtr* peer_ptr,
 }
 
 int MiniRtcAddVideoStream(MiniRtcPeerPtr* peer_ptr, const char* stream_id) {
-  if (!peer_ptr || !peer_ptr->peer_connection) {
-    LOG_ERROR("Peer connection not created");
-    return -1;
-  }
+  if (!peer_ptr || !peer_ptr->peer_connection || !stream_id || !*stream_id) return -1;
   return peer_ptr->peer_connection->AddVideoStream(stream_id);
 }
 
 int MiniRtcAddAudioStream(MiniRtcPeerPtr* peer_ptr, const char* stream_id) {
   return MiniRtcAddAudioStreamWithContentType(peer_ptr, stream_id,
-                                              MiniRtcAudioContentType::Speech);
+                                              MiniRtcAudioContentTypeSpeech);
 }
 
 int MiniRtcAddAudioStreamWithContentType(MiniRtcPeerPtr* peer_ptr,
                                          const char* stream_id,
                                          MiniRtcAudioContentType content_type) {
   if (!peer_ptr || !peer_ptr->peer_connection || !stream_id || !*stream_id ||
-      (content_type != MiniRtcAudioContentType::Speech &&
-       content_type != MiniRtcAudioContentType::SystemAudio)) {
+      (content_type != MiniRtcAudioContentTypeSpeech &&
+       content_type != MiniRtcAudioContentTypeSystemAudio)) {
     return -1;
   }
   return peer_ptr->peer_connection->AddAudioStream(stream_id, content_type);
@@ -301,38 +298,27 @@ int MiniRtcAddAudioStreamWithContentType(MiniRtcPeerPtr* peer_ptr,
 
 int MiniRtcAddDataStream(MiniRtcPeerPtr* peer_ptr, const char* stream_id,
                          bool reliable) {
-  if (!peer_ptr || !peer_ptr->peer_connection) {
-    LOG_ERROR("Peer connection not created");
-    return -1;
-  }
+  if (!peer_ptr || !peer_ptr->peer_connection || !stream_id || !*stream_id) return -1;
   return peer_ptr->peer_connection->AddDataStream(stream_id, reliable);
 }
 
 int MiniRtcSendVideoFrame(MiniRtcPeerPtr* peer_ptr,
                           const MiniRtcVideoFrame* video_frame,
                           const char* stream_id) {
-  if (!peer_ptr || !peer_ptr->peer_connection) {
-    LOG_ERROR("Peer connection not created");
-    return -1;
-  }
+  if (!peer_ptr || !peer_ptr->peer_connection || !stream_id || !*stream_id) return -1;
 
   if (!minirtc::IsValidVideoFrameInput(video_frame)) {
     LOG_ERROR("Invalid video frame");
     return -1;
   }
 
-  peer_ptr->peer_connection->SendVideoFrame(video_frame, stream_id);
-
-  return 0;
+  return peer_ptr->peer_connection->SendVideoFrame(video_frame, stream_id);
 }
 
 int MiniRtcRequestVideoKeyFrame(MiniRtcPeerPtr* peer_ptr,
                                 const char* stream_id) {
-  if (!peer_ptr || !peer_ptr->peer_connection) {
-    LOG_ERROR("Peer connection not created");
-    return -1;
-  }
-
+  if (!peer_ptr || !peer_ptr->peer_connection) return -1;
+  if (!stream_id || !*stream_id) return peer_ptr->peer_connection->RequestAllVideoKeyFrames();
   return peer_ptr->peer_connection->RequestVideoKeyFrame(stream_id);
 }
 
@@ -353,7 +339,7 @@ int MiniRtcUpdateVideoSettings(MiniRtcPeerPtr* peer_ptr, const char* remote_id,
       !remote_id_size || quality < MiniRtcVideoQualityLow ||
       quality > MiniRtcVideoQualityHigh ||
       !minirtc::IsLiveVideoFrameRate(frame_rate) ||
-      preference > MiniRtcVideoDegradationPreference::Balanced)
+      preference > MiniRtcVideoDegradationPreferenceBalanced)
     return -1;
   return peer_ptr->peer_connection->UpdateVideoSettings(
       std::string(remote_id, remote_id_size), quality, frame_rate, preference);
@@ -409,10 +395,7 @@ int MiniRtcRequestAllVideoKeyFrames(MiniRtcPeerPtr* peer_ptr) {
 int MiniRtcSendAudioFrame(MiniRtcPeerPtr* peer_ptr,
                           const MiniRtcAudioFrame* audio_frame,
                           const char* stream_id) {
-  if (!peer_ptr || !peer_ptr->peer_connection) {
-    LOG_ERROR("Peer connection not created");
-    return -1;
-  }
+  if (!peer_ptr || !peer_ptr->peer_connection || !stream_id || !*stream_id) return -1;
 
   if (!IsValidAudioFrameInput(audio_frame)) {
     LOG_ERROR("Invalid audio frame");
@@ -424,36 +407,16 @@ int MiniRtcSendAudioFrame(MiniRtcPeerPtr* peer_ptr,
 
 int MiniRtcSendDataFrame(MiniRtcPeerPtr* peer_ptr, const char* data,
                          size_t size, const char* stream_id) {
-  if (!peer_ptr || !peer_ptr->peer_connection) {
-    LOG_ERROR("Peer connection not created");
-    return -1;
-  }
-
-  if (!data || size <= 0) {
-    LOG_ERROR("Invaild data");
-    return -1;
-  }
-
-  peer_ptr->peer_connection->SendDataFrame(data, size, stream_id);
-
-  return 0;
+  if (!peer_ptr || !peer_ptr->peer_connection || !data || !size || !stream_id || !*stream_id) return -1;
+  return peer_ptr->peer_connection->SendDataFrame(
+      data, size, stream_id);
 }
 
 int MiniRtcSendReliableDataFrame(MiniRtcPeerPtr* peer_ptr, const char* data,
                                  size_t size, const char* stream_id) {
-  if (!peer_ptr || !peer_ptr->peer_connection) {
-    LOG_ERROR("Peer connection not created");
-    return -1;
-  }
-
-  if (!data || size <= 0) {
-    LOG_ERROR("Invaild data");
-    return -1;
-  }
-
-  peer_ptr->peer_connection->SendReliableDataFrame(data, size, stream_id);
-
-  return 0;
+  if (!peer_ptr || !peer_ptr->peer_connection || !data || !size || !stream_id || !*stream_id) return -1;
+  return peer_ptr->peer_connection->SendReliableDataFrame(
+      data, size, stream_id);
 }
 
 int MiniRtcSendVideoFrameToPeer(MiniRtcPeerPtr* peer_ptr,
@@ -461,20 +424,16 @@ int MiniRtcSendVideoFrameToPeer(MiniRtcPeerPtr* peer_ptr,
                                 const char* stream_id,
                                 const char* remote_peer_id,
                                 size_t remote_peer_id_size) {
-  if (!peer_ptr || !peer_ptr->peer_connection) {
-    LOG_ERROR("Peer connection not created");
-    return -1;
-  }
+  if (!peer_ptr || !peer_ptr->peer_connection || !stream_id || !*stream_id ||
+      !remote_peer_id || !remote_peer_id_size) return -1;
 
   if (!minirtc::IsValidVideoFrameInput(video_frame)) {
     LOG_ERROR("Invalid video frame");
     return -1;
   }
 
-  peer_ptr->peer_connection->SendVideoFrameToPeer(
+  return peer_ptr->peer_connection->SendVideoFrameToPeer(
       video_frame, stream_id, remote_peer_id, remote_peer_id_size);
-
-  return 0;
 }
 
 int MiniRtcSendAudioFrameToPeer(MiniRtcPeerPtr* peer_ptr,
@@ -482,10 +441,8 @@ int MiniRtcSendAudioFrameToPeer(MiniRtcPeerPtr* peer_ptr,
                                 const char* stream_id,
                                 const char* remote_peer_id,
                                 size_t remote_peer_id_size) {
-  if (!peer_ptr || !peer_ptr->peer_connection) {
-    LOG_ERROR("Peer connection not created");
-    return -1;
-  }
+  if (!peer_ptr || !peer_ptr->peer_connection || !stream_id || !*stream_id ||
+      !remote_peer_id || !remote_peer_id_size) return -1;
 
   if (!IsValidAudioFrameInput(audio_frame)) {
     LOG_ERROR("Invalid audio frame");
@@ -500,15 +457,10 @@ int MiniRtcSendDataFrameToPeer(MiniRtcPeerPtr* peer_ptr, const char* data,
                                size_t size, const char* stream_id,
                                const char* remote_peer_id,
                                size_t remote_peer_id_size) {
-  if (!peer_ptr || !peer_ptr->peer_connection) {
-    LOG_ERROR("Peer connection not created");
-    return -1;
-  }
-
-  peer_ptr->peer_connection->SendDataFrameToPeer(
+  if (!peer_ptr || !peer_ptr->peer_connection || !data || !size || !stream_id || !*stream_id ||
+      !remote_peer_id || !remote_peer_id_size) return -1;
+  return peer_ptr->peer_connection->SendDataFrameToPeer(
       data, size, stream_id, remote_peer_id, remote_peer_id_size);
-
-  return 0;
 }
 
 int MiniRtcSendReliableDataFrameToPeer(MiniRtcPeerPtr* peer_ptr,
@@ -516,11 +468,8 @@ int MiniRtcSendReliableDataFrameToPeer(MiniRtcPeerPtr* peer_ptr,
                                        const char* stream_id,
                                        const char* remote_peer_id,
                                        size_t remote_peer_id_size) {
-  if (!peer_ptr || !peer_ptr->peer_connection) {
-    LOG_ERROR("Peer connection not created");
-    return -1;
-  }
-
+  if (!peer_ptr || !peer_ptr->peer_connection || !data || !size || !stream_id || !*stream_id ||
+      !remote_peer_id || !remote_peer_id_size) return -1;
   return peer_ptr->peer_connection->SendReliableDataFrameToPeer(
       data, size, stream_id, remote_peer_id, remote_peer_id_size);
 }
@@ -542,6 +491,14 @@ int MiniRtcSendSignalMessage(MiniRtcPeerPtr* peer_ptr, const char* message,
   return peer_ptr->peer_connection->SendSignalMessage(message, size);
 }
 
+int MiniRtcSetIcePathCacheDirectory(MiniRtcPeerPtr* peer, const char* directory) {
+  if (!peer || !peer->peer_connection || !directory || !*directory) return -1;
+  try {
+    peer->peer_connection->SetIcePathCacheDirectory(directory);
+    return 0;
+  } catch (...) { return -1; }
+}
+
 int MiniRtcSetDiagnosticDirectory(MiniRtcPeerPtr* peer, const char* directory) {
   if (!peer || !peer->peer_connection || !directory || !*directory) return -1;
   try {
@@ -552,8 +509,10 @@ int MiniRtcSetDiagnosticDirectory(MiniRtcPeerPtr* peer, const char* directory) {
 
 int MiniRtcSetAnnouncementCacheDirectory(MiniRtcPeerPtr* peer, const char* directory) {
   if (!peer || !peer->peer_connection || !directory || !*directory) return -1;
-  peer->peer_connection->SetAnnouncementCacheDirectory(directory);
-  return 0;
+  try {
+    peer->peer_connection->SetAnnouncementCacheDirectory(directory);
+    return 0;
+  } catch (...) { return -1; }
 }
 
 int MiniRtcVerifySignal(MiniRtcPeerPtr* peer) {

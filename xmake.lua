@@ -405,17 +405,25 @@ target("media")
         "src/media/video/assemble_frame",
         "src/api", "src/media", {public = true})
 
+target("minirtc_signaling")
+    set_kind("object")
+    add_deps("log", "ws", "common")
+    add_files("src/signaling/*.cpp")
+    add_includedirs("src/ice")
+    add_includedirs("src/api", {public = true})
+
 target("pc")
     set_kind("object")
-    add_deps("log", "ws", "ice", "transport", "inih", "common")
+    add_deps("log", "minirtc_signaling", "ice", "transport", "inih", "common")
     add_files("src/pc/*.cpp")
     add_includedirs("src/pc", "src/api", {public = true})
+    add_includedirs("src/signaling")
 
 target("minirtc")
     set_kind("static")
     add_deps("log", "pc")
     add_files("src/rtc/*.cpp")
-    add_includedirs("src/rtc", "src/api")
+    add_includedirs("src/rtc", "src/api", "src/signaling")
 
     if is_os("windows") then
         if is_config("USE_CUDA", true) then
@@ -439,7 +447,8 @@ target("minirtc")
 
     end
 
-    add_installfiles("src/api/minirtc.h", "src/api/screen_bitrate.h", {prefixdir = "include"})
+    add_installfiles("src/api/minirtc.h", "src/api/minirtc_types.h", "src/api/signaling.h",
+        {prefixdir = "include"})
 
     -- add_rules("utils.symbols.export_all", {export_classes = true})
 -- after_install(function (target)

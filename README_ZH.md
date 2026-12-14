@@ -1,6 +1,6 @@
 # MiniRTC
 
-轻量级跨平台实时音视频传输库，为 [CrossDesk](https://github.com/kunkundi/crossdesk) 提供媒体编解码、P2P / TURN 连接、网络自适应和数据传输能力。应用负责采集、播放、渲染及业务协议，MiniRTC 负责传输链路。
+MiniRTC 是轻量级跨平台实时音视频传输引擎，支持相机视频、屏幕共享、语音、系统音频和应用数据。引擎负责媒体编解码、P2P / TURN 连接和网络自适应，应用负责采集、播放、渲染及业务协议。
 
 [English](README.md) · [公开 API](src/api/minirtc.h) · [CrossDesk](https://github.com/kunkundi/crossdesk) · [信令服务端](https://github.com/kunkundi/crossdesk-server)
 
@@ -20,7 +20,7 @@
 - **数据传输：** 可靠与非可靠数据流；键鼠、剪贴板、文件等数据的序列化与业务处理由应用实现。
 - **浏览器互通：** 通过 libdatachannel 路径与 [CrossDesk Web Client](https://github.com/kunkundi/crossdesk-web-client) 交互。需要匹配的信令与媒体协商，不是任意 WebRTC 服务的即插即用客户端。
 
-构建产物是 **C++17 静态库**，公开函数采用 `extern "C"` 链接。当前头文件含 C++ 类型与语法，不能直接作为纯 C 头文件使用。
+构建产物是 **C++17 静态库**，公开函数使用 C 链接。C11 和 C++17 程序均可直接包含 `<minirtc.h>`，链接时需带上 C++ 运行库和 MiniRTC 的依赖库。
 
 <a id="platforms"></a>
 
@@ -36,7 +36,7 @@
 | Android arm64 | H.264 / AV1：MediaCodec，失败回退 OpenH264 / SVT-AV1 | H.265：MediaCodec 硬解。H.264 / AV1：MediaCodec，失败回退 OpenH264 / dav1d |
 | HarmonyOS arm64（开发版） | H.264：OpenH264；AV1：SVT-AV1 | H.265：OHCodec 硬解。H.264 / AV1 原生解码，失败回退 OpenH264 / dav1d |
 
-创建原生连接时，向 `MiniRtcCreatePeerWithVideoCodec` 传入 `MiniRtcVideoCodec::H265` 即可优先使用 HEVC Main（8 位 4:2:0）。要将后续连接切换到 HEVC，可调用 `MiniRtcUpdateConnectionParams`，在参数中指定 `video_codec = MiniRtcVideoCodec::H265`，启用硬件加速，并传入所需的 TURN 模式和桌面编码模式。发送视频流需要 HEVC 硬编，接收解码帧需要 HEVC 硬解。Windows 可使用 Media Foundation 硬件编码器和支持 D3D11 的 HEVC 解码器（如 HEVC 视频扩展），启用 CUDA 构建时也可使用 NVENC/NVDEC。macOS 使用 VideoToolbox，Linux 使用 NVENC/NVDEC。默认使用 H.264，与旧版对端协商时也可回退到 H.264。若要固定使用 H.264，可传入 `MiniRtcVideoCodec::H264Only`，即使对端优先选择 HEVC 或 AV1 也会使用 H.264。
+创建原生连接时，向 `MiniRtcCreatePeerWithVideoCodec` 传入 `MiniRtcVideoCodecH265` 即可优先使用 HEVC Main（8 位 4:2:0）。要将后续连接切换到 HEVC，可调用 `MiniRtcUpdateConnectionParams`，在参数中指定 `video_codec = MiniRtcVideoCodecH265`，启用硬件加速，并传入所需的 TURN 模式和桌面编码模式。发送视频流需要 HEVC 硬编，接收解码帧需要 HEVC 硬解。Windows 可使用 Media Foundation 硬件编码器和支持 D3D11 的 HEVC 解码器（如 HEVC 视频扩展），启用 CUDA 构建时也可使用 NVENC/NVDEC。macOS 使用 VideoToolbox，Linux 使用 NVENC/NVDEC。默认使用 H.264，与旧版对端协商时也可回退到 H.264。若要固定使用 H.264，可传入 `MiniRtcVideoCodecH264Only`，即使对端优先选择 HEVC 或 AV1 也会使用 H.264。
 
 SVT-AV1 软件编码在「平衡」模式下，目标超过 60 FPS 时使用 M10，目标不超过 60 FPS 时使用 M8。「帧率优先」使用 M10，「画质优先」使用 M8。M10 以部分压缩效率换取编码速度，实际帧率取决于画面内容与 CPU 性能。
 
@@ -86,9 +86,9 @@ xmake b minirtc
 
 ## 接入应用
 
-公开函数、类型、回调及全局枚举项统一使用 `MiniRtc` 前缀。头文件先定义类型与配置，再按生命周期、信令、流、媒体、数据、直连和辅助操作组织函数。调用方需迁移到新名称，并使用匹配的库重新构建。
+常规接入只需包含 [`<minirtc.h>`](src/api/minirtc.h)。它引入[公共类型与配置](src/api/minirtc_types.h)和[信令扩展](src/api/signaling.h)，并按功能组织 Peer 生命周期、流注册、媒体收发和直连接口。公开名称统一使用 `MiniRtc` 前缀。
 
-公开函数与数据类型统一声明在 `minirtc.h`，SDK 安装该头文件。日志回调和级别通过 `MiniRtcConfigureLogging` 配置，地址与连接拒绝解析、Android JavaVM 设置也通过该入口提供。
+只使用类型、配置或回调的模块可以单独包含 `<minirtc_types.h>`。创建 Peer 前即可通过 [`MiniRtcEstimateVideoBitrate`](docs/INTEGRATION.md#video-bitrate) 估算相机视频或屏幕共享的载荷码率。
 
 1. 清零 `MiniRtcParams`，填写信令地址、本机身份、编解码选项、TURN 模式、SRTP 和回调。
 2. 创建 Peer 并检查结果，在协商前注册视频、音频和数据流。
@@ -96,7 +96,7 @@ xmake b minirtc
 4. 加入远程会话，等待 `MiniRtcConnectionConnected` 后再发送帧或数据。
 5. 结束时停止应用侧采集和发送、退出会话，再销毁 Peer。
 
-从 [初始化示例与回调约定](docs/INTEGRATION.md#integration) 开始，并以 [公开头文件](src/api/minirtc.h) 为接口依据。当前调用路径要求三个状态 / 报告回调有效；`tests/` 中的旧示例不能作为现行接入教程。
+从 [初始化示例与回调约定](docs/INTEGRATION.md#integration) 开始，并以 [公开头文件](src/api/minirtc.h) 为接口依据。ID 会话的状态和网络报告回调按需设置。注册与媒体分属不同进程时，参见[入站会话分派](docs/INTEGRATION.md#registration)。
 
 <a id="frames"></a>
 

@@ -21,7 +21,7 @@
 #include "clock/system_clock.h"
 #include "media_channel.h"
 #include "media_codec.h"
-#include "minirtc.h"
+#include "minirtc_types.h"
 #include "rtc/rtc.hpp"
 #include "rtc/websocket.hpp"
 #include "task_queue.h"
@@ -146,7 +146,7 @@ class DataChannelTransport
   std::shared_mutex data_streams_mutex_;
 
   MediaCodecConfig media_config_;
-  MiniRtcVideoQuality video_quality_ = MiniRtcVideoQuality::MiniRtcVideoQualityHigh;
+  MiniRtcVideoQuality video_quality_ = MiniRtcVideoQualityHigh;
   std::atomic<int> video_frame_rate_limit_{30};
   std::mutex video_settings_mutex_;
 

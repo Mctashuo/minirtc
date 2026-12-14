@@ -59,7 +59,7 @@ xmake b minirtc
 
 All Android support lives in this repository. An embedding application can include its `xmake.lua` directly while keeping build and package caches in a separate directory. Before creating a peer, the Android host must export its system TrustManager roots to an app-owned PEM file and set `SSL_CERT_FILE` to that path. MiniRTC loads that file explicitly and verifies the certificate chain and hostname. Android uses the same decode task submission logic as the other platforms; compressed-frame queue length and waiting time are currently unbounded.
 
-To send AV1, set `MiniRtcParams::av1_encoding=true`, add a video stream and submit NV12 frames. With hardware acceleration enabled, MediaCodec is tried first and falls back to SVT-AV1; with it disabled, encoding uses SVT-AV1 directly. Real-time performance depends on the selected codec, device, resolution, and frame rate.
+To send AV1, set `params.av1_encoding = true`, add a video stream and submit NV12 frames. With hardware acceleration enabled, MediaCodec is tried first and falls back to SVT-AV1; with it disabled, encoding uses SVT-AV1 directly. Real-time performance depends on the selected codec, device, resolution, and frame rate.
 
 ### HarmonyOS
 
@@ -79,7 +79,7 @@ xmake show -t minirtc
 xmake install -o build/install minirtc
 ```
 
-The first command shows the resolved target and dependencies; the second installs the library and public header under `build/install`. The archive is `libminirtc.a`, or `minirtc.lib` on Windows. Copying this archive alone is insufficient to link a complete application: matching dependency libraries, system libraries, and Apple frameworks are also needed. Use Xmake's resolved configuration as the dependency source of truth.
+The first command shows the resolved target and dependencies; the second installs the library and public headers under `build/install`. The archive is `libminirtc.a`, or `minirtc.lib` on Windows. Copying this archive alone is insufficient to link a complete application: matching dependency libraries, system libraries, and Apple frameworks are also needed. Use Xmake's resolved configuration as the dependency source of truth.
 
 Useful commands: `xmake f --menu` shows options, `xmake b -vy minirtc` enables verbose build output, and `xmake b -r minirtc` rebuilds the target.
 
@@ -87,31 +87,39 @@ Useful commands: `xmake f --menu` shows options, `xmake b -vy minirtc` enables v
 
 ## Integration
 
-Use [src/api/minirtc.h](../src/api/minirtc.h) as the API reference. The current lifecycle is:
+For ordinary integration, include `<minirtc.h>`. When distributing the SDK manually, keep the three headers in the same directory. Each compiles independently in C11 and C++17.
 
-1. Zero-initialize with `MiniRtcParams params{}`, then set endpoints, media options, and callbacks. `MiniRtcParams` has no application-level defaults; zero initialization does not enable TURN or SRTP.
+| Header | When to use it |
+| --- | --- |
+| [`minirtc.h`](../src/api/minirtc.h) | Manage peers, register streams, exchange media and data, or start direct sessions. Includes shared types and signaling extensions. |
+| [`minirtc_types.h`](../src/api/minirtc_types.h) | Define configuration, callbacks, frames and network reports. Includes TURN policy and statistics initialization helpers. |
+| [`signaling.h`](../src/api/signaling.h) | Manage built-in signaling, track join requests, supply external signaling or route incoming sessions. |
+
+C and C++ use the same prefixed constants, such as `MiniRtcVideoCodecH264`. In C, initialize configuration with `MiniRtcParams params = {0};`. Use `MiniRtcEmptyNetTrafficStats()` to initialize a report with `rtt_ms` set to `-1` until a sample is available. Zero represents a valid 0 ms sample.
+
+1. Zero-initialize `MiniRtcParams`, then set endpoints, media options, and callbacks. Enable TURN and SRTP as needed.
 2. Call `MiniRtcCreatePeer(&params)` and check the result. Register streams with `MiniRtcAddVideoStream`, `MiniRtcAddAudioStream`, and `MiniRtcAddDataStream` before negotiating a session.
 3. Call `MiniRtcInit(peer)` to start asynchronous signaling. **A zero return value does not mean login succeeded**; wait for `MiniRtcSignalConnected` through `on_signal_status`.
-4. The initiating peer calls `MiniRtcJoinConnection(peer, "remote-id@password")` to join a CrossDesk session. `user_id` is the local login identity, not the remote target ID. Identity registration and password rules are defined by the signaling service.
+4. Call `MiniRtcJoinConnection(peer, target_id)` to request a session. `user_id` identifies the local peer and `target_id` identifies the remote peer. The signaling service defines identity formats, registration and authentication.
 5. After `on_connection_status` reports `MiniRtcConnectionConnected`, send media or data using the registered stream names. API return values do not confirm remote delivery.
-6. Call `MiniRtcLeaveConnection` to leave the session. Stop application capture and sending tasks before calling `if (peer) MiniRtcDestroyPeer(&peer);`. Destruction clears the pointer.
+6. Call `MiniRtcLeaveConnection` to leave the session. Stop application capture and sending tasks before calling `MiniRtcDestroyPeer(&peer);`. Destruction clears the pointer. Repeating the call with a null handle is safe.
 
 ### Configuration example
 
 This function builds parameters for direct configuration; it does not open a network connection. Replace the example IP. Implement the callbacks in your application and add the required media/data receive callbacks before calling `MiniRtcCreatePeer`.
 
-```cpp
-#include <cstdio>
+```c
+#include <stdio.h>
 #include "minirtc.h"
 
 MiniRtcParams MakeParams(const char* login_identity,
                          MiniRtcOnSignalStatus on_signal,
                          MiniRtcOnConnectionStatus on_connection,
                          MiniRtcOnNetStatusReport on_stats, void* context) {
-  MiniRtcParams params{};
+  MiniRtcParams params = {0};
   params.use_cfg_file = false;
-  std::snprintf(params.signal_server_ip, sizeof(params.signal_server_ip), "%s",
-                "203.0.113.10");
+  snprintf(params.signal_server_ip, sizeof(params.signal_server_ip), "%s",
+           "203.0.113.10");
   params.signal_server_port = 9099;
   params.hardware_acceleration = true;
   params.native_video_output = false;
@@ -121,11 +129,11 @@ MiniRtcParams MakeParams(const char* login_identity,
   params.relay_start_bitrate_bps = 1500000;
   params.disable_receiver_padding_probing = true;
   params.enable_srtp = true;
-  params.video_content_type = MiniRtcVideoContentType::ScreenContent;
+  params.video_content_type = MiniRtcVideoContentTypeScreenContent;
   params.video_quality = MiniRtcVideoQualityHigh;
   params.video_frame_rate = 60;
   params.video_degradation_preference =
-      MiniRtcVideoDegradationPreference::MaintainResolution;
+      MiniRtcVideoDegradationPreferenceMaintainResolution;
   params.on_signal_status = on_signal;
   params.on_connection_status = on_connection;
   params.on_net_status_report = on_stats;
@@ -141,16 +149,65 @@ MiniRtcParams MakeParams(const char* login_identity,
 
 `disable_receiver_padding_probing` defaults to `false`, preserving receiver-side padding probes. With `true`, each native connection suppresses padding probes until its first local video RTP packet enters the send queue; receiving remote video or sending audio/application data does not lift the restriction. Once local video starts, normal probing and ALR bandwidth recovery during static content remain available; the video pause API still controls paused sending. This applies to direct and relay paths, not browser WebRTC. INI mode reads the same boolean key from `[bandwidth]`, defaulting to `false` for missing or invalid values. Changing the parameter after creating a connection does not update that connection.
 
+<a id="registration"></a>
+
+### Incoming session routing
+
+Choose one initializer per peer. Use `MiniRtcInit` for ordinary device login or `MiniRtcInitDirectPeer` for IP direct sessions. To separate registration and media, create two kinds of peers.
+
+1. Create a registration peer with the usual `MiniRtcParams` and call `MiniRtcInitRegistration(peer, route)`. It handles login, delivery receipts, session tickets and recovery reports without registering streams or starting an ICE worker.
+2. The worker calls `route(signal, user_data)` in signaling order. Copy the required fields of `MiniRtcSessionSignal` into a queue and return `0` promptly. A nonzero return aborts this admission. All pointers are borrowed for the callback. A rejoin gets a new `session_id` and reports for the old ID are rejected.
+3. Register streams on the media peer and call `MiniRtcInitWithSignaling` with `signal->local_id` and a send callback. Route outbound messages back to the registration peer for transmission with `MiniRtcSendSignalMessage`. Dispatch incoming events as follows.
+
+| Event | Media peer action |
+| --- | --- |
+| `MiniRtcSessionStart` | Pass `remote_id`, `data` and `size` to `MiniRtcStartIncomingSession`. Associate the observer context with the `session_id`. |
+| `MiniRtcSessionMessage` | Pass the original bytes and size to `MiniRtcReceiveSignalingMessage`. |
+| `MiniRtcSessionEnd` | Stop this session and release its media resources. |
+
+Queue observations for the registration owner to call `MiniRtcReportSessionEvent(registration, session_id, event)`. Report `MiniRtcSessionClosed` on normal teardown and `MiniRtcSessionAborted` if endpoint creation fails or the endpoint disappears. Avoid waiting for another process or destroying a peer inside a callback.
+
+### Using an existing signaling channel (optional C API)
+
+After creating the peer and registering its streams, include `<minirtc.h>` in C or C++ to bind the authenticated device ID and send callback to the peer. The callback receives a JSON buffer, its byte count and the caller's context. Return `0` when queued or `-1` on failure. Initialization reads the descriptor during the call. Keep the callback and context valid until peer destruction completes.
+
+```c
+#include <minirtc.h>
+
+int bind_signaling(MiniRtcPeerPtr* peer, const char* local_id,
+                   MiniRtcSignalingSend send, void* context) {
+  MiniRtcSignalingTransport transport = {sizeof(transport), local_id, send, context};
+  return MiniRtcInitWithSignaling(peer, &transport);
+}
+```
+
+Applications that authorize incoming connections themselves can generate an offer with `MiniRtcStartIncomingSession(peer, remote_id, ice, ice_size, observe, context)`. Pass a version-1 ICE configuration JSON buffer with an expiry, configuration ID and server list. Supply its byte count as `ice_size`. The optional observer receives the `MiniRtcSessionEvent` for this negotiation and the supplied context. The application manages its own tickets and recovery reports in this mode.
+
+With the built-in signaling protocol, the signaling module handles admissions, delivery receipts, tickets and recovery reports. Deliver messages addressed to the peer in order through `MiniRtcReceiveSignalingMessage(peer, message, size)`. During a temporary interruption, pass `MiniRtcSignalReconnecting` to `MiniRtcSetSignalingStatus` to preserve established RTC sessions. After reauthentication, pass `MiniRtcSignalConnected` to resume signaling and replay session reports. Pass `MiniRtcSignalClosed` when the channel closes permanently to retire the sessions.
+
+### IP direct signaling
+
+Authenticate the signaling channel and register streams before calling `MiniRtcInitDirectPeer` and `MiniRtcStartDirectSession`. Use the same `session_id` on both peers and set `offerer = true` on exactly one peer.
+
+Copy and queue the local routing message from `send_signal`. Check `transmission_id`, `user_id` and `remote_user_id` against the authenticated session, then construct the outgoing JSON as shown below. Include the agreed `session_id` on every message and omit the three local routing fields. Deliver messages in order to `MiniRtcReceiveDirectSignal`. Forwarding the callback payload unchanged triggers `MiniRtcDirectInvalidSignal`.
+
+| Local message | Message for the remote peer |
+| --- | --- |
+| `offer` or `answer` | Keep `type` and `sdp`. |
+| `new_candidate` | Set `type` to `candidate`, keep `ufrag` and copy the `sdp` value into `candidate`. |
+| `new_candidate` with `sdp` equal to `a=end-of-candidates\r\n` | Set `type` to `candidate`, keep `ufrag`, set `end_of_candidates = true` and omit `candidate`. |
+
 ### Callbacks and threads
 
-The optional `MiniRtcParams::on_signal_exchange` callback adapts application-specific signaling authentication. `PrepareLogin` supplies the default login request on every WebSocket open; `IncomingMessage` supplies incoming messages before internal handling, including login results. Return `0` for normal processing, a positive number for the JSON bytes written into `response` (sent by the engine while consuming the current message), or `-1` to fail authentication without fallback. Respect the supplied output capacity and never destroy the peer synchronously inside the callback.
+The optional `params.on_signal_exchange` callback adapts application-specific signaling authentication. `MiniRtcSignalExchangeStagePrepareLogin` supplies the default login request on every WebSocket open; `MiniRtcSignalExchangeStageIncomingMessage` supplies incoming messages before internal handling, including login results. Return `0` for normal processing, a positive number for the JSON bytes written into `response` (sent by the engine while consuming the current message), or `-1` to fail authentication without fallback. Respect the supplied output capacity and never destroy the peer synchronously inside the callback.
 
-With an adapter, the application owns authentication state and reconnect credentials; MiniRTC does not apply its built-in reconnect token or password fallback. Standard successful login replies still update engine connection state. Keys, tokens and authorization fields remain opaque to the engine. Clients without an adapter retain their existing behavior. The added `MiniRtcParams` field requires rebuilding both application and library; initialize configuration with `MiniRtcParams{}`.
+With an adapter, the application owns authentication state and reconnect credentials; MiniRTC does not apply its built-in reconnect token or password fallback. Standard successful login replies still update engine connection state. Keys, tokens and authorization fields remain opaque to the engine. Clients without an adapter retain their existing behavior. The added `MiniRtcParams` field requires rebuilding both application and library; initialize configuration with `MiniRtcParams params = {0};`.
 
-- **Provide valid `on_signal_status`, `on_connection_status`, and `on_net_status_report` callbacks.** Current paths invoke them directly; use matching no-op functions if you do not need their events.
+- `on_signal_status`, `on_connection_status` and `on_net_status_report` are optional for ID sessions. Monitor the first two to distinguish login from an established media session. IP direct sessions require `on_connection_status`.
 - Receive video through `on_receive_video_frame`, audio through `on_receive_audio_buffer`, and application data through `on_receive_data_buffer`. The legacy `on_receive_video_buffer` field is not wired into the current video-frame dispatch path.
 - `on_signal_message` receives messages not consumed by the internal signaling handler; it is not a tap for every raw signaling message.
-- Callbacks can run on internal worker threads. Dispatch UI work to the application thread, copy or retain data as needed, and avoid destroying a peer synchronously inside its callback. Keep `user_data` valid until destruction completes, and keep the `user_id` string alive at least until `MiniRtcInit` has read it.
+- In `on_net_status_report`, an `rtt_ms` of `-1` means a sample is unavailable. C code constructing its own statistics can use `MiniRtcNetTrafficStats stats = { .rtt_ms = -1 };` for that initial state.
+- Callbacks can run on internal worker threads. Dispatch UI work to the application thread, copy or retain data as needed, and avoid destroying a peer synchronously inside its callback. Creation copies `user_id` and the configuration strings. Keep callbacks and `user_data` valid until destruction completes.
 - Read identifiers and buffers using their supplied lengths, without relying on an extra `\0` terminator. Network-report pointers are also borrowed for the callback duration.
 
 <a id="frames"></a>
@@ -166,13 +223,35 @@ With an adapter, the application owns authentication state and reconnect credent
 | Unreliable data | Register with `MiniRtcAddDataStream(..., false)` and use `MiniRtcSendDataFrame` |
 | Reliable data | Register with `MiniRtcAddDataStream(..., true)` and use `MiniRtcSendReliableDataFrame` |
 
+When a reliable send returns `MiniRtcSendWouldBlock`, no bytes were accepted. Keep the original payload and retry it in order later. A broadcast returns this code only when every peer is blocked. Other failures can indicate partial delivery, so avoid retrying an entire broadcast.
+
 Frame/data sending APIs have corresponding `*ToPeer` variants for a specific remote peer. `MiniRtcRequestVideoKeyFrame` / `MiniRtcRequestAllVideoKeyFrames` request keyframes from local sending encoders; they are not general remote-decoder recovery commands.
 
-With native output, `MiniRtcVideoFrame::data` may be null even though `size` still contains the logical NV12 size. Check `native_frame` first. If packed CPU data is needed, check that `copy_to_nv12` exists and check its result; do not dereference CUDA addresses as CPU pointers. Android MediaCodec output has no `copy_to_nv12`: use `payload.android_media_codec.render(owner, ANativeWindow*)`, which consumes the output buffer once. This output-only frame cannot be submitted as encoder input, and codec resets invalidate retained tokens.
+With native output, `frame.data` may be null even though `size` still contains the logical NV12 size. Check `native_frame` first. If packed CPU data is needed, check that `copy_to_nv12` exists and check its result; do not dereference CUDA addresses as CPU pointers. Android MediaCodec output has no `copy_to_nv12`: use `payload.android_media_codec.render(owner, ANativeWindow*)`, which consumes the output buffer once. This output-only frame cannot be submitted as encoder input, and codec resets invalidate retained tokens.
 
 **Retaining native frames beyond a callback:** descriptor pointers are valid only during the API call or callback. Copy the descriptor and call `retain(owner)` before keeping it; call `release(owner)` after its last use. Saving the pointer or copying only `MiniRtcVideoFrame` does not retain the owner. Copy CPU buffers before asynchronous use as well. Input descriptors must set `struct_size`, dimensions, payload, owner, and callbacks correctly; see [native_video_frame.h](../src/frame/native_video_frame.h) for validation.
 
-`video_frame_rate` currently accepts 30 / 60; other values normalize to 60. Degradation preferences are `MaintainFrameRate`, `MaintainResolution`, and `Balanced`. The application still supplies captured frames at an appropriate cadence.
+The initial `video_frame_rate` accepts 30, 60, 120 or 144 fps. Other values normalize to 60. During a session, `MiniRtcUpdateVideoSettings` also accepts 15 fps. Degradation preferences are `MaintainFrameRate`, `MaintainResolution`, and `Balanced`. The application still supplies captured frames at an appropriate cadence.
+
+<a id="video-bitrate"></a>
+
+### Estimate video bitrate
+
+Call `MiniRtcEstimateVideoBitrate` without creating a peer. Supply positive dimensions and a positive frame rate. The quality preset caps the pixel count. Set both dimensions to zero to use that cap directly.
+
+```c
+#include <minirtc.h>
+
+MiniRtcVideoBitrateEstimate EstimateScreenVideo(void) {
+  return MiniRtcEstimateVideoBitrate(
+      MiniRtcVideoContentTypeScreenContent, MiniRtcVideoQualityHigh,
+      1920, 1080, 60);
+}
+```
+
+Both fields are in bits per second. `recommended_bps` is the suggested video payload rate. `maximum_bps` is the ceiling for this content. Screen sharing scales with frame rate up to 144 fps. For cameras, pass `MiniRtcVideoContentTypeRealtimeVideo`. The estimate depends on resolution and `maximum_bps` is zero because the transport allocates bandwidth. Two zero fields indicate invalid input.
+
+To migrate from `screen_bitrate.h`, include `<minirtc.h>` and link the updated MiniRTC library. The query estimates payload rates only. When setting a per-peer video budget with `MiniRtcUpdateVideoBitrateLimit`, allow for multiple streams, packet overhead and repair traffic.
 
 <a id="network"></a>
 
@@ -197,7 +276,13 @@ After negotiating this capability, MiniRTC rejects missing, invalid, or expired 
 - With the current CrossDesk Server, login and negotiation messages carry temporary TURN credentials. MiniRTC validates `host`, `port`, `username`, `password`, and `expires_at` on receipt, then updates configuration for subsequent connections. Do not embed `COTURN_AUTH_SECRET` in the application.
 - The example leaves static TURN endpoints and credentials empty and uses server-issued values. Relay connections require correctly configured Coturn, a reachable advertised address, and valid credentials. `MiniRtcTurnAutoUdpTcp` does not deploy a relay service.
 - Desktop libnice builds enable UPnP and can attempt gateway mapping outside forced-relay modes. The iOS, Android, and HarmonyOS recipes disable UPnP; support also depends on the gateway.
-- The matching libnice patches let supported native peers keep trying to upgrade a relayed connection to P2P. Forced-relay modes do not perform this upgrade; it is not an unconditional switch available for every peer.
+- When both peers support relay upgrades, direct checks can continue for 30 seconds after the first relay selection. The controlling peer can nominate the first validated direct UDP pair without waiting for a second path. Forced-relay modes skip upgrades.
+- If both peers negotiate `a=x-minirtc-late-check:1` in SDP and verify the DTLS peer, a session still using TURN can recheck existing direct UDP pairs 60–65 seconds after the first relay selection. A second check at 180–185 seconds requires a previous valid direct response on the local endpoint. Busy processes skip checks. Each endpoint selects at most two pairs per round and sends at most 12 scheduled requests in six seconds, including retransmissions and nomination. Checks reuse existing sockets and require no extra signaling round trip or TURN allocation.
+- Older peers and proxy connections skip late checks. Set `MINIRTC_ICE_LATE_CHECKS=0` before starting the process to disable late checks while preserving the initial upgrade window.
+- When both peers support relay upgrades, a single-component direct UDP path can become ready after fresh validation and nomination with consent in both directions. Other high-priority checks continue in the background. This also applies to first connections and cache misses.
+- The client records a path only after DTLS verification and direct UDP readiness. In-memory entries are scoped to the signaling service and peer IDs, with a limit of 128. Matching current candidates take precedence for 30 seconds. The previous local port is preferred for five minutes. Entries expire after 30 minutes or a local address list change.
+- At normal session close, the client saves up to 128 records in `ice-paths-v1`. Set the directory for each peer with `MiniRtcSetIcePathCacheDirectory(peer, directory)` before initialization. The default is the `minirtc` subdirectory of the user cache. Records contain hashed peer and network identifiers, interface index, local port, candidate type, timestamps and connection metrics. No raw IDs, IP addresses, remote ports or credentials are written. A matching network and interface allow one attempt to bind the previous local port for seven days after success, with immediate fallback to OS allocation. For 30 days, latency, reliability and recency can prioritize one current candidate.
+- Reconnection still requires fresh ICE checks and sends no probes solely to historical addresses. Forced relay, proxies, reliable ICE and pinned LAN connections skip both caches. Set `MINIRTC_ICE_PATH_HISTORY=0` before startup for memory only, or `MINIRTC_ICE_PATH_CACHE=0` to disable both caches. Fast readiness remains available. The switches leave existing cache files in place.
 - Several virtual-interface prefixes are excluded by default, including Docker, TUN / TAP, WireGuard, Tailscale, and ZeroTier. Windows checks both the adapter's friendly name and its driver description and skips addresses in `198.18.0.0/15`, a range commonly used by Fake-IP tunnels. To gather candidates through a VPN or on that subnet, reconfigure and build with `--MINIRTC_INCLUDE_VIRTUAL_ICE_INTERFACES=true`. See the [libnice recipe](../thirdparty/libnice/xmake.lua) for the list and patches.
 
 ### TLS and INI configuration
@@ -215,7 +300,7 @@ With `use_cfg_file=true`, server and media settings are read from the INI file a
 | Symptom | What to check |
 | --- | --- |
 | `MiniRtcInit` succeeds but login does not | Observe signaling callbacks and check WSS endpoint, reachability, and certificate trust |
-| Crash during login | Verify the three required callbacks and application-context lifetime |
+| Crash during login | Check callback signatures and keep their context valid through peer destruction |
 | Login works but a session fails | Check both peers' service, remote ID / password, TURN credentials, UDP / TCP, and relay ports |
 | Black video with native output | Handle `native_frame`, not only `data`; verify type, stride, owner lifetime, and renderer |
 | Audio input rejected | Supply exactly 10 ms of 48 kHz mono 16-bit PCM per call |
@@ -228,4 +313,4 @@ Validate on the target platform with two-peer login, direct / forced TURN sessio
 
 ### Selected relay protocol
 
-`MiniRtcNetTrafficStats::relay_protocol` reports the native transport’s selected local client-to-TURN protocol (`UDP`, `TCP`, or `TLS`). It is empty before selection, on a direct path, or when only the remote peer relays. Do not infer it from `NiceCandidate::transport`, the configured list, or the outer VPN transport. Rebuild all consumers when updating this statistics struct.
+`stats.relay_protocol` reports the native transport’s selected local client-to-TURN protocol (`UDP`, `TCP`, or `TLS`). It is empty before selection, on a direct path, or when only the remote peer relays. Do not infer it from `NiceCandidate::transport`, the configured list, or the outer VPN transport. Rebuild all consumers when updating this statistics struct.

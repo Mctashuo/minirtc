@@ -12,14 +12,20 @@
 #include <chrono>
 #include <cstdint>
 #include <map>
-#include <nlohmann/json.hpp>
+#include <memory>
 #include <regex>
+#include <string>
+#include <utility>
+#include <vector>
+
+#include <nlohmann/json.hpp>
 
 #include "ice_utils.h"
-#include "network_proxy.h"
-#include "minirtc.h"
+#include "minirtc_types.h"
 
 namespace minirtc {
+
+struct NetworkProxy;
 
 // libnice reserves three preference bits for TURN endpoints.
 inline constexpr size_t kMaxTurnEndpoints = 8;
@@ -77,7 +83,9 @@ struct IceServerConfiguration {
   std::string id;
   int64_t expires_at = 0;
   std::vector<IceServerEndpoint> servers;
-  NetworkProxyPtr proxy;  // Local configuration, never supplied by signaling.
+  std::shared_ptr<const NetworkProxy> proxy;  // Local configuration, never supplied by signaling.
+  std::string path_cache_scope;  // Local signaling service, independent of rotating ICE credentials.
+  std::string path_cache_directory;  // Set locally by the embedding application.
 
   bool Fresh(int64_t now = IceUnixTime()) const {
     if (expires_at <= now + 5) return false;
@@ -161,9 +169,9 @@ inline bool ParseIceServerConfiguration(const nlohmann::json& ice,
 
 inline bool IceTurnTransportAllowed(const IceServerEndpoint& server,
                                     MiniRtcTurnMode mode) {
-  return server.turn && MiniRtcIsValidTurnMode(mode) && mode != MiniRtcTurnMode::MiniRtcTurnDisabled &&
-         (mode != MiniRtcTurnMode::MiniRtcTurnForceUdp || !server.tcp) &&
-         (mode != MiniRtcTurnMode::MiniRtcTurnForceTcp || server.tcp);
+  return server.turn && MiniRtcIsValidTurnMode(mode) && mode != MiniRtcTurnDisabled &&
+         (mode != MiniRtcTurnForceUdp || !server.tcp) &&
+         (mode != MiniRtcTurnForceTcp || server.tcp);
 }
 
 }  // namespace minirtc
