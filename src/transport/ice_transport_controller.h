@@ -213,6 +213,7 @@ class IceTransportController
                     const PacketFeedbackRegistration& registration,
                     const webrtc::PacedPacketInfo& pacing_info);
   void PostUpdates(webrtc::NetworkControlUpdate update);
+  void ApplyPacerConfig(const webrtc::PacerConfig& config);
   void UpdateVideoBitrateAllocation();
   void UpdateFecProtection();
   void ResetFecAdaptation(bool reset_feedback = true);
@@ -372,6 +373,11 @@ class IceTransportController
     std::atomic<uint64_t> pacer_rejected_expected_queue_only_total{0};
     std::atomic<uint64_t> pacer_rejected_oldest_wait_only_total{0};
     std::atomic<uint64_t> pacer_rejected_both_total{0};
+    // Rejections while the congestion window was full: the pacer is held back
+    // by unacknowledged data, not by its own queue.
+    std::atomic<uint64_t> pacer_rejected_congested_total{0};
+    // Capture total at the last periodic send summary (stream_senders_mutex_).
+    uint64_t send_summary_capture_total = 0;
     bool encode_frame_queued = false;  // Protected by stream_senders_mutex_.
     std::atomic<uint64_t> encode_queue_dropped_frame_total{0};
     int64_t frame_admission_window_started_ms = 0;
@@ -670,6 +676,14 @@ class IceTransportController
   bool fec_update_queued_ = false;  // Guarded by stream_senders_mutex_.
   int64_t rtx_bitrate_limit_bps_ = 0;  // Guarded by stream_senders_mutex_.
   int64_t fec_snapshot_ms_ = -1, fec_log_ms_ = -1;
+  // Congestion-control queue only: persistence of the static-content
+  // critical network state (see PostUpdates).
+  uint64_t cc_feedback_count_ = 0;  // Congestion-control feedback batches.
+  uint64_t static_critical_feedback_ = 0;
+  float static_critical_loss_ = -1.0f;
+  int64_t static_critical_since_ms_ = -1;
+  int64_t static_critical_seen_ms_ = -1;
+  int static_critical_estimates_ = 0;
   std::map<uint32_t, FecFeedbackSnapshot> fec_feedback_snapshots_;
   std::optional<uint8_t> video_abs_send_time_ext_id_;
   std::optional<uint8_t> video_abs_recv_time_ext_id_;

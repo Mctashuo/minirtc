@@ -879,9 +879,15 @@ void RtpVideoReceiver::MaybeLogRecoveryStats(bool force) {
     return;
   }
   last_recovery_stats_log_ms_ = now_ms;
+  uint64_t fec_recovered = 0;
   {
     std::lock_guard<std::mutex> lock(fec_mtx_);
     if (fec_receiver_) {
+      const uint64_t total = fec_receiver_->Stats().recovered_packets;
+      fec_recovered = total >= summary_fec_recovered_
+                          ? total - summary_fec_recovered_
+                          : total;
+      summary_fec_recovered_ = total;
       const auto& fec = fec_receiver_->Stats();
       LOG_DEBUG(
           "FEC receive: channel={} source={} repair={} recovered={} expired={} "
@@ -926,6 +932,21 @@ void RtpVideoReceiver::MaybeLogRecoveryStats(bool force) {
       fir_responses != 0
           ? static_cast<int64_t>(fir_response_total_ms / fir_responses)
           : -1;
+
+  std::array<uint64_t, 5> gaps{};
+  for (size_t i = 0; i < gaps.size(); ++i) gaps[i] = take(completed_gap_buckets_[i]);
+  if (completed_frames != 0 || discarded_frames != 0 || soft_stalls != 0 ||
+      hard_timeouts != 0 || fir_sent != 0 || admission_stalls != 0) {
+    LOG_INFO("Video receive summary: channel={} interval_ms={} completed_frames={} "
+             "gaps_ms_lt50/50_99/100_249/250_699/ge700=[{},{},{},{},{}] "
+             "discarded_frames={} soft_stalls={} hard_timeouts={} "
+             "accepted_rtx_packets={} late_rtx_packets={} fec_recovered={} "
+             "fir_sent={} admission_stalls={}",
+             log_context_, interval_ms, completed_frames, gaps[0], gaps[1],
+             gaps[2], gaps[3], gaps[4], discarded_frames, soft_stalls,
+             hard_timeouts, accepted_rtx_packets, late_rtx_packets,
+             fec_recovered, fir_sent, admission_stalls);
+  }
 
   const bool has_recovery_activity =
       discarded_frames != 0 || soft_stalls != 0 || hard_timeouts != 0 ||
@@ -1462,6 +1483,14 @@ bool RtpVideoReceiver::Process() {
       OnCompleteRecoveryFrame(recovery_timestamp, completed_keyframe, now_ms,
                               recovery_request_generation);
       recovery_completed_frames_.fetch_add(1, std::memory_order_relaxed);
+      const int64_t previous_ms =
+          last_completed_frame_ms_.exchange(now_ms, std::memory_order_relaxed);
+      if (previous_ms >= 0 && now_ms >= previous_ms) {
+        const int64_t gap = now_ms - previous_ms;
+        const size_t bucket = gap < 50 ? 0 : gap < 100 ? 1 : gap < 250 ? 2
+                              : gap < 700 ? 3 : 4;
+        completed_gap_buckets_[bucket].fetch_add(1, std::memory_order_relaxed);
+      }
       if (on_receive_complete_frame_) {
         on_receive_complete_frame_(std::move(completed_frame));
       }

@@ -7,6 +7,7 @@
 #ifndef _RTP_VIDEO_RECEIVER_H_
 #define _RTP_VIDEO_RECEIVER_H_
 
+#include <array>
 #include <atomic>
 #include <condition_variable>
 #include <thread>
@@ -334,6 +335,12 @@ class RtpVideoReceiver : public ThreadBase {
   std::unique_ptr<NackRequester> nack_;
 
   std::atomic<uint64_t> recovery_completed_frames_{0};
+  // Gaps between completed frames, for the periodic receive summary:
+  // <50, 50-99, 100-249, 250-699 and >=700 ms. A still desktop refreshes about
+  // once a second, so only the middle buckets indicate visible stalls.
+  std::array<std::atomic<uint64_t>, 5> completed_gap_buckets_{};
+  std::atomic<int64_t> last_completed_frame_ms_{-1};
+  uint64_t summary_fec_recovered_ = 0;  // Protected by fec_mtx_.
   std::atomic<uint64_t> recovery_discarded_frames_{0};
   std::atomic<uint64_t> recovery_soft_stalls_{0};
   std::atomic<uint64_t> recovery_hard_timeouts_{0};

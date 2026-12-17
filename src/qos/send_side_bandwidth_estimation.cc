@@ -158,8 +158,15 @@ SendSideBandwidthEstimation::SendSideBandwidthEstimation()
 
 SendSideBandwidthEstimation::~SendSideBandwidthEstimation() {}
 
+void SendSideBandwidthEstimation::SetLossTolerance(
+    const LossBasedBweV2::LossTolerance& tolerance) {
+  loss_tolerance_ = tolerance;
+  loss_based_bwe_->SetLossTolerance(tolerance);
+}
+
 void SendSideBandwidthEstimation::OnRouteChange(double loss_recovery_max_increase) {
   loss_based_bwe_ = std::make_unique<LossBasedBweV2>(loss_recovery_max_increase);
+  if (loss_tolerance_) loss_based_bwe_->SetLossTolerance(*loss_tolerance_);
   loss_based_state_ = LossBasedState::kDelayBasedEstimate;
   acknowledged_rate_.reset();
   min_bitrate_history_.clear();

@@ -203,7 +203,9 @@ int ResolutionAdapter::FrameRateForBudget(int media_bps, int width, int height,
   const double fraction = IsHighDetailBalancedHevc() ? 1.0 : kStartRatio;
   const int floor = std::min(video_frame_rate_,
       video_degradation_preference_ == MiniRtcVideoDegradationPreferenceBalanced
-          ? VideoAdaptationPolicy::kBalancedFrameRate : 5);
+          ? VideoAdaptationPolicy::kBalancedFrameRate
+          : VideoAdaptationPolicy::QualityPriorityMotionFloor(media_bps,
+                                                               previous_fps));
   // Small desktop changes can sustain up to 30 fps at low rates. Allow
   // another step on faster links only with most of the motion budget in
   // hand, so a scroll can fall back without a large burst.

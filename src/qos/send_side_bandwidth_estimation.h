@@ -79,6 +79,8 @@ class SendSideBandwidthEstimation {
   ~SendSideBandwidthEstimation();
 
   void OnRouteChange(double loss_recovery_max_increase = 1.3);
+  // Kept across route changes, which recreate the loss-based estimator.
+  void SetLossTolerance(const LossBasedBweV2::LossTolerance& tolerance);
 
   DataRate target_rate() const;
   LossBasedState loss_based_state() const;
@@ -146,6 +148,7 @@ class SendSideBandwidthEstimation {
   // should be cleaned up.
   void ApplyTargetLimits(Timestamp at_time);
 
+  std::optional<LossBasedBweV2::LossTolerance> loss_tolerance_;
   std::unique_ptr<LossBasedBweV2> loss_based_bwe_ =
       std::make_unique<LossBasedBweV2>();
   RttBasedBackoff rtt_backoff_;

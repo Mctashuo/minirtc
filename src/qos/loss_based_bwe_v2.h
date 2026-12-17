@@ -72,6 +72,17 @@ class LossBasedBweV2 {
 
   void SetAcknowledgedBitrate(DataRate acknowledged_bitrate);
   void SetMinMaxBitrate(DataRate min_bitrate, DataRate max_bitrate);
+  // Desktop streams tolerate random loss better than the defaults:
+  // |max_hold_duration| bounds the exponentially growing HOLD after a
+  // loss-limited decrease, so one burst of Wi-Fi loss cannot pin a still
+  // page's estimate for a minute. |instant_upper_bound_balance| scales the
+  // instant upper bound balance / (average loss - offset); the default
+  // 100 kbps caps the estimate near 3 Mbps at 8% loss.
+  struct LossTolerance {
+    TimeDelta max_hold_duration = TimeDelta::Seconds(60);
+    DataRate instant_upper_bound_balance = DataRate::KilobitsPerSec(100);
+  };
+  void SetLossTolerance(const LossTolerance& tolerance);
   void UpdateBandwidthEstimate(const std::vector<PacketResult>& packet_results,
                                DataRate delay_based_estimate, bool in_alr,
                                bool uncongested = false);
@@ -220,6 +231,8 @@ class LossBasedBweV2 {
   DataRate delay_based_estimate_ = DataRate::PlusInfinity();
   LossBasedBweV2::Result loss_based_result_ = LossBasedBweV2::Result();
   HoldInfo last_hold_info_ = HoldInfo();
+  TimeDelta max_hold_duration_ = TimeDelta::Seconds(60);
+  DataRate instant_upper_bound_balance_;
   PaddingInfo last_padding_info_ = PaddingInfo();
   double average_reported_loss_ratio_ = 0.0;
   double random_loss_allowance_ = 0.0;

@@ -467,6 +467,16 @@ if is_plat("macosx") then
         add_files("tests/video_toolbox_admission_rate_test.cpp")
 end
 
+-- Pure policy contracts for desktop motion: pacing under loss, quality-priority
+-- frame-rate floor and static-hold persistence. No devices or network needed.
+target("desktop_motion_policy_test")
+    set_kind("binary")
+    set_default(false)
+    add_deps("minirtc")
+    add_includedirs("src/api", "src/common", "src/frame", "src/media",
+        "src/media/resolution_adapter", "src/qos", "src/shared")
+    add_files("tests/desktop_motion_policy_test.cpp")
+
 -- No sockets or signaling credentials are needed for the TURN policy contract.
 target("turn_policy_test")
     set_kind("binary")

@@ -61,11 +61,15 @@ constexpr size_t kHighDetailKeyFrameMaxBytes = 512 * 1024;
 constexpr int kInputsWithoutDecodedOutput = 30;
 constexpr int64_t kDecodeStallRequestIntervalMs = 1000;
 
-webrtc::TimeDelta PacerBurstInterval(bool relay_path, bool host_direct_lan) {
+webrtc::TimeDelta PacerBurstInterval(bool relay_path, bool host_direct_lan,
+                                     bool screen_content) {
   if (relay_path) return webrtc::TimeDelta::Millis(5);
   // A low LAN RTT can raise pacing to 100 Mbps even over Wi-Fi. Spread a
   // large desktop keyframe across wakeups at that rate.
   if (host_direct_lan) return webrtc::TimeDelta::Millis(2);
+  // Off the local network a page turn's frame crosses home routers and access
+  // links that drop line-rate bursts. Release desktop video in small slices.
+  if (screen_content) return webrtc::TimeDelta::Millis(5);
   return webrtc::PacingController::kDefaultBurstInterval;
 }
 
@@ -200,9 +204,12 @@ void IceTransportController::Create(bool offer_peer, std::string remote_user_id,
       starting_bitrates_, disable_receiver_padding_probing_, RelayQosConfig::FromEnvironment(),
       media_config_.video_content_type == MiniRtcVideoContentTypeScreenContent
           ? kMaxScreenNetworkBitrateBps : kDefaultMaxNetworkBitrateBps);
+  controller_->SetScreenContent(media_config_.video_content_type ==
+                                MiniRtcVideoContentTypeScreenContent);
   if (video_bitrate_limit_bps_ > 0)
     controller_->SetMaxTotalAllocatedBitrate(
-        DataRate::BitsPerSec(video_bitrate_limit_bps_));
+        DataRate::BitsPerSec(video_bitrate_limit_bps_),
+        Timestamp::Millis(clock_->CurrentTimeMs()));
   const int relay_path_state =
       relay_path_state_.load(std::memory_order_acquire);
   const int host_direct_path_state =
@@ -222,7 +229,9 @@ void IceTransportController::Create(bool offer_peer, std::string remote_user_id,
   paced_sender_->SetIncludeOverhead();
   paced_sender_->SetPacingRates(DataRate::BitsPerSec(300000), DataRate::Zero());
   paced_sender_->SetSendBurstInterval(
-      PacerBurstInterval(relay_path_state == 1, host_direct_path_state == 1));
+      PacerBurstInterval(relay_path_state == 1, host_direct_path_state == 1,
+                         media_config_.video_content_type ==
+                             MiniRtcVideoContentTypeScreenContent));
   paced_sender_->SetQueueTimeLimit(TimeDelta::Millis(
       media_config_.video_content_type == MiniRtcVideoContentTypeScreenContent
           ? kDesktopPacerQueueLimitMs
@@ -973,6 +982,9 @@ int IceTransportController::SendVideo(const MiniRtcVideoFrame* video_frame,
         // the queue's expected delay and oldest packet exceed their limits.
         context->RecordPacerRejection(expected_queue_full,
                                       oldest_packet_expired);
+        if (is_congested_.load())
+          context->pacer_rejected_congested_total.fetch_add(
+              1, std::memory_order_relaxed);
         return 0;
       }
     }
@@ -2920,7 +2932,9 @@ void IceTransportController::SetRelayPath(bool relay_path, bool host_direct_path
         if (paced_sender_) {
           paced_sender_->PauseProbingUntil(now);
           paced_sender_->SetSendBurstInterval(
-              PacerBurstInterval(relay_path, normalized_host_direct));
+              PacerBurstInterval(relay_path, normalized_host_direct,
+                                 media_config_.video_content_type ==
+                                     MiniRtcVideoContentTypeScreenContent));
           paced_sender_->SetMaxBurstSize(PacingController::kMaxBurstSize);
           paced_sender_->SetMaxHoldBackWindow(
               PacedSender::kDefaultMaxHoldBackWindow);
@@ -4111,6 +4125,7 @@ void IceTransportController::OnCongestionControlFeedback(
     if (feedback_msg.has_value() && task_queue_cc_) {
       task_queue_cc_->PostTask([this, feedback_msg]() mutable {
         if (controller_ && feedback_msg->route_id == cc_route_id_) {
+          ++cc_feedback_count_;
           PostUpdates(
               controller_->OnTransportPacketsFeedback(feedback_msg.value()));
           UpdateCongestedState();
@@ -4221,6 +4236,32 @@ void IceTransportController::OnSentPacket(
   }
 }
 
+void IceTransportController::ApplyPacerConfig(
+    const webrtc::PacerConfig& config) {
+  if (!task_queue_pacer_ || !paced_sender_) return;
+  applied_audio_reserve_bps_ = audio_reserve_bps_;
+  // Allocation alone does not protect audio during a long IDR. Its
+  // packets bypass this pacer and still need airtime as the IDR drains.
+  const DataRate total = config.data_rate();
+  const DataRate reserve = std::min(total * 0.5,
+                                    DataRate::BitsPerSec(audio_reserve_bps_));
+  const DataRate data_rate = total - reserve;
+  const DataRate padding = config.pad_rate();
+  const DataRate pad_rate = padding - std::min(padding, reserve);
+  const auto max_burst_size = config.max_burst_size;
+  const auto max_hold_back_window = config.max_hold_back_window;
+  task_queue_pacer_->PostTask(
+      [this, data_rate, pad_rate, max_burst_size, max_hold_back_window]() {
+        if (max_burst_size) {
+          paced_sender_->SetMaxBurstSize(*max_burst_size);
+        }
+        if (max_hold_back_window) {
+          paced_sender_->SetMaxHoldBackWindow(*max_hold_back_window);
+        }
+        paced_sender_->SetPacingRates(data_rate, pad_rate);
+      });
+}
+
 void IceTransportController::PostUpdates(webrtc::NetworkControlUpdate update) {
   if (update.congestion_window) {
     congestion_window_size_ = *update.congestion_window;
@@ -4242,30 +4283,7 @@ void IceTransportController::PostUpdates(webrtc::NetworkControlUpdate update) {
       applied_audio_reserve_bps_ != audio_reserve_bps_)
     update.pacer_config =
         controller_->GetPacingRates(webrtc_clock_->CurrentTime());
-  if (update.pacer_config && task_queue_pacer_ && paced_sender_) {
-    applied_audio_reserve_bps_ = audio_reserve_bps_;
-    // Allocation alone does not protect audio during a long IDR. Its
-    // packets bypass this pacer and still need airtime as the IDR drains.
-    const DataRate total = update.pacer_config->data_rate();
-    const DataRate reserve = std::min(total * 0.5,
-                                      DataRate::BitsPerSec(audio_reserve_bps_));
-    const DataRate data_rate = total - reserve;
-    const DataRate padding = update.pacer_config->pad_rate();
-    const DataRate pad_rate = padding - std::min(padding, reserve);
-    const auto max_burst_size = update.pacer_config->max_burst_size;
-    const auto max_hold_back_window =
-        update.pacer_config->max_hold_back_window;
-    task_queue_pacer_->PostTask(
-        [this, data_rate, pad_rate, max_burst_size, max_hold_back_window]() {
-          if (max_burst_size) {
-            paced_sender_->SetMaxBurstSize(*max_burst_size);
-          }
-          if (max_hold_back_window) {
-            paced_sender_->SetMaxHoldBackWindow(*max_hold_back_window);
-          }
-          paced_sender_->SetPacingRates(data_rate, pad_rate);
-        });
-  }
+  if (update.pacer_config) ApplyPacerConfig(*update.pacer_config);
 
   if (!update.probe_cluster_configs.empty() && task_queue_pacer_ &&
       paced_sender_) {
@@ -4311,6 +4329,51 @@ void IceTransportController::PostUpdates(webrtc::NetworkControlUpdate update) {
         const bool static_content_network_critical =
             VideoAdaptationPolicy::IsStaticContentNetworkCritical(
                 network_estimate.loss_rate_ratio, network_rtt_ms);
+        // Leave a still page's hold only on sustained deterioration: one
+        // feedback interval of Wi-Fi loss must not release it. Count feedback
+        // batches, not estimates: this runs on every controller tick, and
+        // window pushback can republish a cached RTT under a new timestamp.
+        const int64_t critical_now_ms = clock_->CurrentTimeMs();
+        // A gap in observation (no recent video output) breaks the run: the
+        // network may have recovered while nothing was watching.
+        if (static_critical_seen_ms_ >= 0 &&
+            critical_now_ms - static_critical_seen_ms_ >
+                VideoAdaptationPolicy::kStaticContentCriticalSustainMs) {
+          static_critical_since_ms_ = -1;
+          static_critical_estimates_ = 0;
+        }
+        if (static_content_network_critical) {
+          static_critical_seen_ms_ = critical_now_ms;
+          // A sample counts only when new feedback refreshed the critical
+          // value. Every batch measures RTT; the loss estimate moves only
+          // once enough packets settle, so small batches leave it stale.
+          const bool rtt_critical =
+              network_rtt_ms >= VideoAdaptationPolicy::kStaticContentCriticalRttMs;
+          const bool loss_refreshed =
+              network_estimate.loss_rate_ratio >=
+                  VideoAdaptationPolicy::kStaticContentCriticalLossRate &&
+              network_estimate.loss_rate_ratio != static_critical_loss_;
+          if (cc_feedback_count_ != static_critical_feedback_ &&
+              (rtt_critical || loss_refreshed)) {
+            static_critical_feedback_ = cc_feedback_count_;
+            static_critical_loss_ = network_estimate.loss_rate_ratio;
+            if (static_critical_since_ms_ < 0)
+              static_critical_since_ms_ = critical_now_ms;
+            ++static_critical_estimates_;
+          }
+        } else {
+          static_critical_seen_ms_ = -1;
+          static_critical_since_ms_ = -1;
+          static_critical_estimates_ = 0;
+          static_critical_feedback_ = 0;
+          static_critical_loss_ = -1.0f;
+        }
+        const bool static_content_network_critical_sustained =
+            VideoAdaptationPolicy::IsStaticContentNetworkCriticalSustained(
+                static_content_network_critical, static_critical_estimates_,
+                static_critical_since_ms_ < 0
+                    ? 0
+                    : critical_now_ms - static_critical_since_ms_);
         for (auto& [channel_name, context] : stream_senders_) {
           if (!has_recent_video_output(context) || !context->codec ||
               context->startup.limit.pixels) {
@@ -4361,7 +4424,7 @@ void IceTransportController::PostUpdates(webrtc::NetworkControlUpdate update) {
             context->freeze_resolution = true;
           } else if (context->freeze_resolution &&
                      (!is_screen_content ||
-                      static_content_network_critical)) {
+                      static_content_network_critical_sustained)) {
             // Severe loss or RTT deterioration overrides the exit hold. Small
             // estimate movements use the normal hysteresis below so a static
             // desktop does not oscillate between native and mapped sizes.
@@ -4481,7 +4544,7 @@ void IceTransportController::PostUpdates(webrtc::NetworkControlUpdate update) {
                 channel_name,
                 !is_screen_content
                     ? "content_type"
-                    : (static_content_network_critical
+                    : (static_content_network_critical_sustained
                            ? "network_conditions"
                            : "alr_exit_hysteresis"));
             context->ResetPendingBandwidthMapping();
@@ -4956,6 +5019,45 @@ void IceTransportController::UpdateFecProtection() {
                    item.first, snapshot.interval_ms, snapshot.rejected,
                    snapshot.expected_queue_max_ms, snapshot.oldest_wait_max_ms);
         }
+        // Periodic sender summary while frames are being captured, so a field
+        // log shows the budget, cadence, frame sizes and every drop cause
+        // around a stall. Counters are cumulative for the stream.
+        const uint64_t captured =
+            c->capture_input_frame_total.load(std::memory_order_relaxed);
+        if (captured != c->send_summary_capture_total) {
+          c->send_summary_capture_total = captured;
+          const auto& rate = c->video_rate_control;
+          LOG_INFO(
+              "Video send summary: stream={} resolution={}x{} "
+              "media_budget_bps={} encoder_target_bps={} encoded_bps={} "
+              "admission_fps={} capture_fps={} encoded_fps={} "
+              "max_frame_bytes={} max_delta_bytes={} max_key_bytes={} "
+              "captured_total={} pacer_rejected_total={} "
+              "rejected_expected_only={} rejected_oldest_only={} "
+              "rejected_both={} rejected_congested={} "
+              "encode_queue_dropped_total={} rate_dropped_total={} "
+              "cwnd_dropped_total={} queue_ms={} congested={} "
+              "static_hold={}",
+              item.first, c->target_width.value_or(c->source_width),
+              c->target_height.value_or(c->source_height),
+              c->fec_protection.media_bitrate_bps, rate.encoder_target_bps(),
+              rate.encoded_bitrate_bps(now_ms),
+              c->admission_frame_rate.value_or(media_config_.max_frame_rate),
+              c->measured_capture_input_frame_rate,
+              c->measured_encoded_frame_rate, rate.max_frame_bytes(now_ms),
+              rate.max_delta_frame_bytes(now_ms),
+              rate.max_keyframe_bytes(now_ms), captured,
+              c->pacer_rejected_frame_total.load(std::memory_order_relaxed),
+              c->pacer_rejected_expected_queue_only_total.load(
+                  std::memory_order_relaxed),
+              c->pacer_rejected_oldest_wait_only_total.load(
+                  std::memory_order_relaxed),
+              c->pacer_rejected_both_total.load(std::memory_order_relaxed),
+              c->pacer_rejected_congested_total.load(std::memory_order_relaxed),
+              c->encode_queue_dropped_frame_total.load(std::memory_order_relaxed),
+              rate.rate_dropped_frames(), rate.cwnd_dropped_frames(), queue_ms,
+              is_congested_.load(), c->freeze_resolution);
+        }
         if (snapshot.HasActivity()) {
           LOG_DEBUG("Video admission pressure: stream={} interval_ms={} "
                     "rejected={} reject_observed_span_max_ms={} "
@@ -5001,7 +5103,12 @@ void IceTransportController::UpdateFecProtection() {
     paced_sender_->AbandonVideoFrame(
         abandoned->first, webrtc::Timestamp::Micros(abandoned->second));
   if (probe_limit != applied_probe_limit_bps_) {
-    controller_->SetMaxTotalAllocatedBitrate(DataRate::BitsPerSec(probe_limit));
+    // Sustained padding follows the same ceiling; apply it now rather than at
+    // the next estimate change.
+    if (const auto pacer = controller_->SetMaxTotalAllocatedBitrate(
+            DataRate::BitsPerSec(probe_limit),
+            Timestamp::Millis(clock_->CurrentTimeMs())))
+      ApplyPacerConfig(*pacer);
     paced_sender_->SetProbeBitrateLimit(probe_limit);
     applied_probe_limit_bps_ = probe_limit;
   }

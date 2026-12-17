@@ -44,6 +44,9 @@ public:
   static constexpr int64_t kStaticContentMaxRttMs = 150;
   static constexpr float kStaticContentCriticalLossRate = 0.05f;
   static constexpr int64_t kStaticContentCriticalRttMs = 300;
+  // A still page leaves its hold only when the critical state persists.
+  static constexpr int kStaticContentCriticalMinEstimates = 2;
+  static constexpr int64_t kStaticContentCriticalSustainMs = 1000;
 
   // Ignore small bandwidth-estimate movements. A spatial downgrade is only
   // useful when the mapped area is at least 20% below the current area.
@@ -54,6 +57,33 @@ public:
   static constexpr size_t kLowFrameRateWindowCount = 3;
   static constexpr size_t kLowFrameRateRequiredWindows = 2;
   static constexpr int kBalancedFrameRate = 30;
+
+  // Quality priority keeps every pixel and trades cadence for budget. A page
+  // turn at a handful of frames per second reads as a stall, so once the
+  // budget can carry small frames keep motion fluid and let each frame be
+  // softer; the idle refresh restores detail after the motion stops. Very low
+  // budgets keep the sparse cadence: hardware encoders cannot make native
+  // desktop frames small enough to sustain more.
+  static constexpr int kQualityMotionFloorFps = 30;
+  static constexpr int kQualityReducedMotionFloorFps = 15;
+  static constexpr int kQualitySparseFloorFps = 5;
+  static constexpr int kQualityMotionFloorMinBps = 4'000'000;
+  static constexpr int kQualityReducedMotionFloorMinBps = 1'500'000;
+  // |previous_fps| applies the same 10% downward hysteresis as the budget
+  // rungs, so an estimate hovering at a threshold does not flap the cadence.
+  static int QualityPriorityMotionFloor(int media_bps, int previous_fps) {
+    const auto reaches = [&](int floor_fps, int min_bps) {
+      const int64_t required = previous_fps >= floor_fps
+                                   ? int64_t(min_bps) * 9 / 10
+                                   : min_bps;
+      return media_bps >= required;
+    };
+    if (reaches(kQualityMotionFloorFps, kQualityMotionFloorMinBps))
+      return kQualityMotionFloorFps;
+    if (reaches(kQualityReducedMotionFloorFps, kQualityReducedMotionFloorMinBps))
+      return kQualityReducedMotionFloorFps;
+    return kQualitySparseFloorFps;
+  }
 
   static int MinimumFrameRate(int configured_frame_rate,
                               bool balanced = false) {
@@ -210,6 +240,16 @@ public:
         : (kNoBoostLoss - loss_rate) / (kNoBoostLoss - kFullRateLoss);
     if (fraction <= 0) return 0;
     return static_cast<int>(media_bps * fraction);
+  }
+
+  // |distinct_estimates| counts network estimates in the current critical run;
+  // |critical_ms| is how long the run has lasted.
+  static bool IsStaticContentNetworkCriticalSustained(bool critical,
+                                                      int distinct_estimates,
+                                                      int64_t critical_ms) {
+    return critical &&
+           distinct_estimates >= kStaticContentCriticalMinEstimates &&
+           critical_ms >= kStaticContentCriticalSustainMs;
   }
 
   static bool IsBandwidthMappingStable(int64_t now_ms,

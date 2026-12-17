@@ -11,6 +11,7 @@
 #include "api/transport/network_control.h"
 #include "api/transport/network_types.h"
 #include "bitrate_limits.h"
+#include "burst_loss_pacing_policy.h"
 #include "delay_based_bwe.h"
 #include "delivery_rate_limiter.h"
 #include "lan_low_latency_policy.h"
@@ -52,10 +53,16 @@ class CongestionControl {
   void OnProbeCompleted(int cluster_id, int sent_packets, Timestamp at_time);
   void OnProbeAborted(int cluster_id, Timestamp at_time, const char* reason);
   void OnVideoSendPaused(bool paused, Timestamp at_time);
-  void SetMaxTotalAllocatedBitrate(DataRate bitrate);
+  // Returns a pacer configuration when the padding ceiling changed after the
+  // pacer was configured.
+  std::optional<PacerConfig> SetMaxTotalAllocatedBitrate(DataRate bitrate,
+                                                         Timestamp at_time);
   PacerConfig GetPacingRates(Timestamp at_time) const;
   // Read on the controller queue before posting an encoder allocation.
   std::optional<DataRate> VideoResumeLimit(Timestamp at_time) const;
+  // Desktop video sends large bursty frames: pace them by loss feedback on
+  // direct paths and bound how long a loss HOLD can pin the estimate.
+  void SetScreenContent(bool screen_content);
 
   NetworkControlUpdate SetRelayPath(bool relay_path, Timestamp at_time,
                                     bool route_changed = false,
@@ -139,6 +146,10 @@ class CongestionControl {
   bool relay_path_ = false;
   bool host_direct_path_ = false;
   LanLowLatencyPolicy lan_low_latency_policy_;
+  BurstLossPacingPolicy burst_loss_pacing_;
+  bool screen_content_ = false;
+  DataRate max_total_allocated_ = DataRate::Zero();
+  Timestamp last_summary_time_ = Timestamp::MinusInfinity();
   std::optional<BandwidthLimitedCause> last_probe_limited_cause_;
   bool first_feedback_received_ = false;
   Timestamp last_diagnostic_time_ = Timestamp::MinusInfinity();

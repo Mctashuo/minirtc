@@ -33,7 +33,6 @@ namespace webrtc {
 namespace {
 
 constexpr TimeDelta kInitHoldDuration = TimeDelta::Millis(300);
-constexpr TimeDelta kMaxHoldDuration = TimeDelta::Seconds(60);
 
 bool IsValid(DataRate datarate) { return datarate.IsFinite(); }
 
@@ -83,6 +82,7 @@ LossBasedBweV2::LossBasedBweV2(double max_increase_factor)
   instant_upper_bound_temporal_weights_.resize(config_.observation_window_size);
   CalculateTemporalWeights();
   last_hold_info_.duration = kInitHoldDuration;
+  instant_upper_bound_balance_ = config_.instant_upper_bound_bandwidth_balance;
 }
 
 bool LossBasedBweV2::IsReady() const {
@@ -110,6 +110,20 @@ void LossBasedBweV2::SetAcknowledgedBitrate(DataRate acknowledged_bitrate) {
   } else {
     LOG_WARN("The acknowledged bitrate must be finite: {}",
              ToString(acknowledged_bitrate));
+  }
+}
+
+void LossBasedBweV2::SetLossTolerance(const LossTolerance& tolerance) {
+  if (tolerance.max_hold_duration.IsFinite() &&
+      tolerance.max_hold_duration >= kInitHoldDuration) {
+    max_hold_duration_ = tolerance.max_hold_duration;
+    if (last_hold_info_.duration > max_hold_duration_)
+      last_hold_info_.duration = max_hold_duration_;
+  }
+  if (tolerance.instant_upper_bound_balance.IsFinite() &&
+      tolerance.instant_upper_bound_balance > DataRate::Zero()) {
+    instant_upper_bound_balance_ = tolerance.instant_upper_bound_balance;
+    if (cached_instant_upper_bound_) CalculateInstantUpperBound();
   }
 }
 
@@ -321,7 +335,7 @@ void LossBasedBweV2::UpdateBandwidthEstimate(
           average_reported_loss_ratio_);
       last_hold_info_ = {
           last_send_time_most_recent_observation_ + last_hold_info_.duration,
-          std::min(kMaxHoldDuration,
+          std::min(max_hold_duration_,
                    last_hold_info_.duration * config_.hold_duration_factor),
           bounded_bandwidth_estimate};
     }
@@ -740,7 +754,7 @@ void LossBasedBweV2::CalculateInstantUpperBound() {
   const double offset =
       config_.instant_upper_bound_loss_offset + random_loss_allowance_;
   const double excess = average_reported_loss_ratio_ - offset;
-  const auto balance = config_.instant_upper_bound_bandwidth_balance;
+  const auto balance = instant_upper_bound_balance_;
   // Avoid converting a near-zero excess into an out-of-range integer
   // rate, including before a finite application limit has been set.
   const double ceiling = max_bitrate_.IsFinite()
