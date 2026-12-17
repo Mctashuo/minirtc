@@ -4,6 +4,7 @@
 #include <string>
 
 #include "burst_loss_pacing_policy.h"
+#include "desktop_tuning.h"
 #include "resolution_adapter.h"
 #include "video_adaptation_policy.h"
 
@@ -134,9 +135,77 @@ void TestStaticHoldExitNeedsPersistence() {
          "a recovered network does not release the hold");
 }
 
+void TestTuningFile() {
+  using minirtc::DesktopTuning;
+  const auto defaults = DesktopTuning::Parse("");
+  Expect(defaults == minirtc::DesktopTuningValues{}, "empty file keeps defaults");
+  Expect(!defaults.burst_pacing, "loss-driven pacing is off by default");
+  std::string applied;
+  const auto v = DesktopTuning::Parse(
+      "# comment\n"
+      "loss_ub_balance_kbps = 2500\n"
+      "loss_hold_max_s=20 ; trailing comment\n"
+      "burst_pacing = 1\n"
+      "burst_pacing_min = 1.5\n"
+      "pace_at_cap = 0\n"
+      "burst_interval_ms = 99\n"
+      "motion_floor_low_fps = 45\n"
+      "settle_refresh_first_ms = 200\n"
+      "unknown_key = 3\n"
+      "static_exit_sustain_ms = abc\n",
+      &applied);
+  Expect(v.loss_ub_balance_kbps == 2500, "balance parsed");
+  Expect(v.loss_hold_max_s == 20, "hold parsed despite trailing comment");
+  Expect(v.burst_pacing && Near(v.burst_pacing_min, 1.5), "pacing knobs parsed");
+  Expect(!v.pace_at_cap, "pace_at_cap parsed");
+  Expect(v.burst_interval_ms == 5, "out-of-range value keeps the default");
+  Expect(v.motion_floor_low_fps == v.motion_floor_high_fps,
+         "low floor never exceeds the high floor");
+  Expect(v.static_exit_sustain_ms == 1000, "non-numeric value keeps the default");
+  Expect(applied.find("burst_interval_ms!=99") != std::string::npos,
+         "rejected values are reported");
+  Expect(applied.find("settle_refresh_first_ms=200") != std::string::npos,
+         "application keys are accepted");
+  Expect(applied.find("unknown_key!=3") != std::string::npos,
+         "unknown keys are reported");
+}
+
+void TestTunedPolicies() {
+  VideoAdaptationPolicy::MotionFloors floors;
+  floors.high_fps = 60;
+  floors.high_bps = 8'000'000;
+  floors.low_fps = 20;
+  floors.low_bps = 1'000'000;
+  Expect(VideoAdaptationPolicy::QualityPriorityMotionFloor(9'000'000, 0, floors) == 60,
+         "tuned high floor");
+  Expect(VideoAdaptationPolicy::QualityPriorityMotionFloor(6'000'000, 0, floors) == 20,
+         "tuned low floor");
+  Expect(VideoAdaptationPolicy::QualityPriorityMotionFloor(500'000, 0, floors) == 5,
+         "sparse floor below the low threshold");
+  Expect(!VideoAdaptationPolicy::IsStaticContentNetworkCriticalSustained(
+             true, 5, 1500, 2000),
+         "a longer tuned sustain holds the page longer");
+
+  BurstLossPacingPolicy policy;
+  policy.Configure(false, 1.25);
+  Expect(!policy.Update(Sample(0, 100, 20)) &&
+             Near(policy.multiplier(), BurstLossPacingPolicy::kMaxMultiplier),
+         "disabled pacing ignores loss");
+  policy.Configure(true, 2.0);
+  policy.Update(Sample(0, 100, 20));
+  policy.Update(Sample(1000, 100, 20));
+  policy.Update(Sample(2000, 100, 20));
+  Expect(Near(policy.multiplier(), 2.0), "tuned minimum bounds the multiplier");
+  policy.Configure(false, 2.0);
+  Expect(Near(policy.multiplier(), BurstLossPacingPolicy::kMaxMultiplier),
+         "disabling restores full pacing at once");
+}
+
 }  // namespace
 
 int main() {
+  TestTuningFile();
+  TestTunedPolicies();
   TestPacingShrinksOnLossAndRecovers();
   TestQualityPriorityMotionFloor();
   TestStaticHoldExitNeedsPersistence();

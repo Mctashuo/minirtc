@@ -12,6 +12,7 @@
 #include "api/transport/network_types.h"
 #include "bitrate_limits.h"
 #include "burst_loss_pacing_policy.h"
+#include "desktop_tuning.h"
 #include "delay_based_bwe.h"
 #include "delivery_rate_limiter.h"
 #include "lan_low_latency_policy.h"
@@ -63,6 +64,10 @@ class CongestionControl {
   // Desktop video sends large bursty frames: pace them by loss feedback on
   // direct paths and bound how long a loss HOLD can pin the estimate.
   void SetScreenContent(bool screen_content);
+  // Applies field-test knobs to desktop video; returns a pacer configuration
+  // when the pacer is already running.
+  std::optional<PacerConfig> ApplyDesktopTuning(const DesktopTuningValues& tuning,
+                                                Timestamp at_time);
 
   NetworkControlUpdate SetRelayPath(bool relay_path, Timestamp at_time,
                                     bool route_changed = false,
@@ -148,6 +153,7 @@ class CongestionControl {
   LanLowLatencyPolicy lan_low_latency_policy_;
   BurstLossPacingPolicy burst_loss_pacing_;
   bool screen_content_ = false;
+  bool pace_at_cap_ = true;
   DataRate max_total_allocated_ = DataRate::Zero();
   Timestamp last_summary_time_ = Timestamp::MinusInfinity();
   std::optional<BandwidthLimitedCause> last_probe_limited_cause_;

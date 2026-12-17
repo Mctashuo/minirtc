@@ -71,18 +71,26 @@ public:
   static constexpr int kQualityReducedMotionFloorMinBps = 1'500'000;
   // |previous_fps| applies the same 10% downward hysteresis as the budget
   // rungs, so an estimate hovering at a threshold does not flap the cadence.
+  struct MotionFloors {
+    int high_fps = kQualityMotionFloorFps;
+    int high_bps = kQualityMotionFloorMinBps;
+    int low_fps = kQualityReducedMotionFloorFps;
+    int low_bps = kQualityReducedMotionFloorMinBps;
+  };
   static int QualityPriorityMotionFloor(int media_bps, int previous_fps) {
+    return QualityPriorityMotionFloor(media_bps, previous_fps, MotionFloors{});
+  }
+  static int QualityPriorityMotionFloor(int media_bps, int previous_fps,
+                                        const MotionFloors& floors) {
     const auto reaches = [&](int floor_fps, int min_bps) {
       const int64_t required = previous_fps >= floor_fps
                                    ? int64_t(min_bps) * 9 / 10
                                    : min_bps;
       return media_bps >= required;
     };
-    if (reaches(kQualityMotionFloorFps, kQualityMotionFloorMinBps))
-      return kQualityMotionFloorFps;
-    if (reaches(kQualityReducedMotionFloorFps, kQualityReducedMotionFloorMinBps))
-      return kQualityReducedMotionFloorFps;
-    return kQualitySparseFloorFps;
+    if (reaches(floors.high_fps, floors.high_bps)) return floors.high_fps;
+    if (reaches(floors.low_fps, floors.low_bps)) return floors.low_fps;
+    return std::min(kQualitySparseFloorFps, floors.low_fps);
   }
 
   static int MinimumFrameRate(int configured_frame_rate,
@@ -244,12 +252,12 @@ public:
 
   // |distinct_estimates| counts network estimates in the current critical run;
   // |critical_ms| is how long the run has lasted.
-  static bool IsStaticContentNetworkCriticalSustained(bool critical,
-                                                      int distinct_estimates,
-                                                      int64_t critical_ms) {
+  static bool IsStaticContentNetworkCriticalSustained(
+      bool critical, int distinct_estimates, int64_t critical_ms,
+      int64_t sustain_ms = kStaticContentCriticalSustainMs) {
     return critical &&
            distinct_estimates >= kStaticContentCriticalMinEstimates &&
-           critical_ms >= kStaticContentCriticalSustainMs;
+           critical_ms >= sustain_ms;
   }
 
   static bool IsBandwidthMappingStable(int64_t now_ms,

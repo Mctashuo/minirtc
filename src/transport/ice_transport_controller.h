@@ -213,6 +213,7 @@ class IceTransportController
                     const PacketFeedbackRegistration& registration,
                     const webrtc::PacedPacketInfo& pacing_info);
   void PostUpdates(webrtc::NetworkControlUpdate update);
+  void ApplyDesktopTuningIfChanged(webrtc::Timestamp at_time);
   void ApplyPacerConfig(const webrtc::PacerConfig& config);
   void UpdateVideoBitrateAllocation();
   void UpdateFecProtection();
@@ -679,6 +680,7 @@ class IceTransportController
   // Congestion-control queue only: persistence of the static-content
   // critical network state (see PostUpdates).
   uint64_t cc_feedback_count_ = 0;  // Congestion-control feedback batches.
+  uint64_t applied_tuning_generation_ = 0;
   uint64_t static_critical_feedback_ = 0;
   float static_critical_loss_ = -1.0f;
   int64_t static_critical_since_ms_ = -1;

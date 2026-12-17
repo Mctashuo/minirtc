@@ -43,9 +43,19 @@ class BurstLossPacingPolicy {
     int lost = 0;
   };
 
+  // Disabled, the multiplier stays at its maximum. |min_multiplier| is
+  // clamped to [1, kMaxMultiplier].
+  void Configure(bool enabled, double min_multiplier) {
+    enabled_ = enabled;
+    min_multiplier_ = std::clamp(min_multiplier, 1.0, kMaxMultiplier);
+    if (!enabled_) Reset();
+    else if (multiplier_ < min_multiplier_) multiplier_ = min_multiplier_;
+  }
+  bool enabled() const { return enabled_; }
+
   // Returns true when the multiplier changed.
   bool Update(const Input& input) {
-    if (!input.applicable) {
+    if (!enabled_ || !input.applicable) {
       const bool changed = multiplier_ != kMaxMultiplier;
       Reset();
       return changed;
@@ -66,12 +76,12 @@ class BurstLossPacingPolicy {
         static_cast<int64_t>(input.lost) * 1000 / input.packets;
     if (loss_permille >= kDecreaseLossPermille) {
       clean_since_ = webrtc::Timestamp::MinusInfinity();
-      if (multiplier_ <= kMinMultiplier ||
+      if (multiplier_ <= min_multiplier_ ||
           (last_decrease_.IsFinite() &&
            input.at_time - last_decrease_ < kDecreaseInterval)) {
         return false;
       }
-      multiplier_ = std::max(kMinMultiplier, multiplier_ * kDecreaseFactor);
+      multiplier_ = std::max(min_multiplier_, multiplier_ * kDecreaseFactor);
       last_decrease_ = input.at_time;
       last_increase_ = input.at_time;
       return true;
@@ -109,6 +119,8 @@ class BurstLossPacingPolicy {
   }
 
  private:
+  bool enabled_ = true;
+  double min_multiplier_ = kMinMultiplier;
   double multiplier_ = kMaxMultiplier;
   webrtc::Timestamp last_decrease_ = webrtc::Timestamp::MinusInfinity();
   webrtc::Timestamp last_increase_ = webrtc::Timestamp::MinusInfinity();

@@ -31,12 +31,12 @@ static_assert(BurstLossPacingPolicy::kMaxMultiplier == kDefaultPaceMultiplier);
 // BWE still reacts to queues. A still page sends little, so a one-minute HOLD
 // after one burst outlasts many page turns. The default instant upper bound
 // (100 kbps / (loss - 5%)) turned 8% loss after a padding burst into a 3 Mbps
-// estimate on a path that had just delivered 30 Mbps; 1 Mbps keeps a safety
-// net for heavy loss (about 4 Mbps at 30%) without that collapse.
-LossBasedBweV2::LossTolerance ScreenLossTolerance() {
+// estimate on a path that had just delivered 30 Mbps. Values: DesktopTuning.
+LossBasedBweV2::LossTolerance ScreenLossTolerance(const DesktopTuningValues& t) {
   LossBasedBweV2::LossTolerance tolerance;
-  tolerance.max_hold_duration = TimeDelta::Seconds(10);
-  tolerance.instant_upper_bound_balance = DataRate::KilobitsPerSec(1000);
+  tolerance.max_hold_duration = TimeDelta::Seconds(t.loss_hold_max_s);
+  tolerance.instant_upper_bound_balance =
+      DataRate::KilobitsPerSec(t.loss_ub_balance_kbps);
   return tolerance;
 }
 constexpr TimeDelta kSummaryInterval = TimeDelta::Seconds(5);
@@ -442,8 +442,18 @@ std::optional<PacerConfig> CongestionControl::SetMaxTotalAllocatedBitrate(
 
 void CongestionControl::SetScreenContent(bool screen_content) {
   screen_content_ = screen_content;
-  if (screen_content) bandwidth_estimation_->SetLossTolerance(ScreenLossTolerance());
+  ApplyDesktopTuning(DesktopTuning::Instance().Get(), Timestamp::MinusInfinity());
   if (!screen_content) burst_loss_pacing_.Reset();
+}
+
+std::optional<PacerConfig> CongestionControl::ApplyDesktopTuning(
+    const DesktopTuningValues& tuning, Timestamp at_time) {
+  if (!screen_content_) return std::nullopt;
+  bandwidth_estimation_->SetLossTolerance(ScreenLossTolerance(tuning));
+  burst_loss_pacing_.Configure(tuning.burst_pacing, tuning.burst_pacing_min);
+  pace_at_cap_ = tuning.pace_at_cap;
+  if (!first_feedback_received_ || !at_time.IsFinite()) return std::nullopt;
+  return GetPacingRates(at_time);
 }
 
 void CongestionControl::UpdatePacketLoss(Timestamp at_time) {
@@ -1161,7 +1171,7 @@ PacerConfig CongestionControl::GetPacingRates(Timestamp at_time) const {
   // multiplier above it. Pacing a page turn at a multiple of an estimate that
   // already exceeds the ceiling only adds line-rate bursts the path drops.
   DataRate pacing_base = last_loss_based_target_rate_;
-  if (!max_total_allocated_.IsZero())
+  if (pace_at_cap_ && !max_total_allocated_.IsZero())
     pacing_base = std::min(pacing_base, max_total_allocated_);
   // BurstLossPacingPolicy keeps the default multiplier unless enabled.
   DataRate pacing_rate = LanLowLatencyPolicy::ComputePacingRate(

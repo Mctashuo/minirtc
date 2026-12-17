@@ -1,4 +1,6 @@
 #include "ice_transport_controller.h"
+
+#include "desktop_tuning.h"
 #include "video_frame_rate.h"
 
 #include <algorithm>
@@ -69,7 +71,9 @@ webrtc::TimeDelta PacerBurstInterval(bool relay_path, bool host_direct_lan,
   if (host_direct_lan) return webrtc::TimeDelta::Millis(2);
   // Off the local network a page turn's frame crosses home routers and access
   // links that drop line-rate bursts. Release desktop video in small slices.
-  if (screen_content) return webrtc::TimeDelta::Millis(5);
+  if (screen_content)
+    return webrtc::TimeDelta::Millis(
+        DesktopTuning::Instance().Get().burst_interval_ms);
   return webrtc::PacingController::kDefaultBurstInterval;
 }
 
@@ -4236,6 +4240,38 @@ void IceTransportController::OnSentPacket(
   }
 }
 
+// Field-test knobs: re-read the tuning file on the congestion-control queue
+// and push changed values into the controller and pacer.
+void IceTransportController::ApplyDesktopTuningIfChanged(Timestamp at_time) {
+  if (media_config_.video_content_type != MiniRtcVideoContentTypeScreenContent)
+    return;
+  auto& tuning = DesktopTuning::Instance();
+  tuning.Poll(at_time.ms());
+  const uint64_t generation = tuning.generation();
+  if (generation == applied_tuning_generation_) return;
+  applied_tuning_generation_ = generation;
+  const auto values = tuning.Get();
+  LOG_INFO("Desktop tuning applied: loss_ub_balance={}kbps hold_max={}s "
+           "burst_pacing={} min={:.2f} pace_at_cap={} burst_interval={}ms "
+           "motion_floor={}fps@{}kbps/{}fps@{}kbps static_exit={}ms",
+           values.loss_ub_balance_kbps, values.loss_hold_max_s,
+           values.burst_pacing, values.burst_pacing_min, values.pace_at_cap,
+           values.burst_interval_ms, values.motion_floor_high_fps,
+           values.motion_floor_high_kbps, values.motion_floor_low_fps,
+           values.motion_floor_low_kbps, values.static_exit_sustain_ms);
+  const int relay = relay_path_state_.load(std::memory_order_acquire);
+  if (paced_sender_) {
+    paced_sender_->SetSendBurstInterval(PacerBurstInterval(
+        relay == 1, host_direct_path_state_.load(std::memory_order_acquire) == 1,
+        true));
+  }
+  if (auto config = controller_->ApplyDesktopTuning(values, at_time)) {
+    webrtc::NetworkControlUpdate update;
+    update.pacer_config = *config;
+    PostUpdates(update);
+  }
+}
+
 void IceTransportController::ApplyPacerConfig(
     const webrtc::PacerConfig& config) {
   if (!task_queue_pacer_ || !paced_sender_) return;
@@ -4373,7 +4409,8 @@ void IceTransportController::PostUpdates(webrtc::NetworkControlUpdate update) {
                 static_content_network_critical, static_critical_estimates_,
                 static_critical_since_ms_ < 0
                     ? 0
-                    : critical_now_ms - static_critical_since_ms_);
+                    : critical_now_ms - static_critical_since_ms_,
+                DesktopTuning::Instance().Get().static_exit_sustain_ms);
         for (auto& [channel_name, context] : stream_senders_) {
           if (!has_recent_video_output(context) || !context->codec ||
               context->startup.limit.pixels) {
@@ -5404,6 +5441,7 @@ void IceTransportController::ScheduleCongestionControl() {
           msg.data_in_flight = transport_feedback_adapter_.GetOutstandingData();
         }
         UpdateCongestedState();
+        ApplyDesktopTuningIfChanged(msg.at_time);
         PostUpdates(controller_->OnProcessInterval(msg));
         ScheduleCongestionControl();
       },
