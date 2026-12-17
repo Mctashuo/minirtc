@@ -48,6 +48,7 @@
 #include "video_encoder_factory.h"
 #include "video_encoder_rate_control.h"
 #include "video_frame_cadence.h"
+#include "static_critical_run.h"
 #include "video_send_diagnostics.h"
 
 typedef void (*OnReceiveVideo)(const MiniRtcVideoFrame*, const char*, const size_t,
@@ -680,12 +681,8 @@ class IceTransportController
   // Congestion-control queue only: persistence of the static-content
   // critical network state (see PostUpdates).
   uint64_t applied_tuning_generation_ = 0;
-  uint64_t static_critical_loss_update_ = 0;
-  uint64_t static_critical_rtt_sample_ = 0;
-  int64_t static_critical_sample_ms_ = -1;
-  int64_t static_critical_since_ms_ = -1;
-  int64_t static_critical_seen_ms_ = -1;
-  int static_critical_estimates_ = 0;
+  minirtc::StaticCriticalRun static_critical_rtt_run_;
+  minirtc::StaticCriticalRun static_critical_loss_run_;
   std::map<uint32_t, FecFeedbackSnapshot> fec_feedback_snapshots_;
   std::optional<uint8_t> video_abs_send_time_ext_id_;
   std::optional<uint8_t> video_abs_recv_time_ext_id_;

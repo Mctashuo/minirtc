@@ -6,6 +6,7 @@
 #include "burst_loss_pacing_policy.h"
 #include "desktop_tuning.h"
 #include "resolution_adapter.h"
+#include "static_critical_run.h"
 #include "video_adaptation_policy.h"
 
 namespace {
@@ -121,18 +122,34 @@ void TestQualityPriorityMotionFloor() {
 }
 
 void TestStaticHoldExitNeedsPersistence() {
-  Expect(!VideoAdaptationPolicy::IsStaticContentNetworkCriticalSustained(
-             true, 1, 5000),
-         "one estimate does not release the hold");
-  Expect(!VideoAdaptationPolicy::IsStaticContentNetworkCriticalSustained(
-             true, 3, 500),
-         "a short critical run does not release the hold");
-  Expect(VideoAdaptationPolicy::IsStaticContentNetworkCriticalSustained(
-             true, 2, 1000),
-         "two estimates over a second release the hold");
-  Expect(!VideoAdaptationPolicy::IsStaticContentNetworkCriticalSustained(
-             false, 5, 5000),
-         "a recovered network does not release the hold");
+  using Run = minirtc::StaticCriticalRun;
+  constexpr int64_t kSustain = 1000;  // the default static_exit_sustain_ms
+  Run run;
+  run.Observe(1, true, 0);
+  Expect(!run.Sustained(kSustain), "one measurement does not release the hold");
+  run.Observe(1, true, 1000);
+  run.Observe(1, true, 1400);
+  Expect(!run.Sustained(kSustain), "a cached value on later ticks is no new sample");
+  run.Observe(2, true, 1000);
+  Expect(run.Sustained(kSustain), "two measurements over a second release the hold");
+  Expect(!run.Sustained(2000), "a longer tuned sustain holds the page longer");
+
+  Run recovered;
+  recovered.Observe(1, true, 0);
+  recovered.Observe(2, false, 500);
+  recovered.Observe(3, true, 1000);
+  Expect(!recovered.Sustained(kSustain), "a fresh non-critical measurement breaks the run");
+
+  Run gap;
+  gap.Observe(1, true, 0);
+  gap.Observe(2, true, 2000);
+  Expect(!gap.Sustained(kSustain), "a gap without measurements breaks the run");
+
+  Run short_run;
+  short_run.Observe(1, true, 0);
+  short_run.Observe(2, true, 300);
+  short_run.Observe(3, true, 600);
+  Expect(!short_run.Sustained(kSustain), "a short critical run does not release the hold");
 }
 
 void TestTuningFile() {
@@ -182,9 +199,6 @@ void TestTunedPolicies() {
          "tuned low floor");
   Expect(VideoAdaptationPolicy::QualityPriorityMotionFloor(500'000, 0, floors) == 5,
          "sparse floor below the low threshold");
-  Expect(!VideoAdaptationPolicy::IsStaticContentNetworkCriticalSustained(
-             true, 5, 1500, 2000),
-         "a longer tuned sustain holds the page longer");
 
   BurstLossPacingPolicy policy;
   policy.Configure(false, 1.25);

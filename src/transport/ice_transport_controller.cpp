@@ -4372,56 +4372,33 @@ void IceTransportController::PostUpdates(webrtc::NetworkControlUpdate update) {
         // batches, not estimates: this runs on every controller tick, and
         // window pushback can republish a cached RTT under a new timestamp.
         const int64_t critical_now_ms = clock_->CurrentTimeMs();
-        // A gap in observation (no recent video output) breaks the run: the
-        // network may have recovered while nothing was watching.
-        if (static_critical_seen_ms_ >= 0 &&
-            critical_now_ms - static_critical_seen_ms_ >
-                VideoAdaptationPolicy::kStaticContentCriticalSustainMs) {
-          static_critical_since_ms_ = -1;
-          static_critical_estimates_ = 0;
+        // RTT and loss are separate runs, each advanced only by a measurement
+        // the estimator actually produced: cached values never count, one
+        // spike seen by both measurements is not two samples, and a gap
+        // without measurements breaks a run.
+        const uint64_t rtt_samples =
+            controller_ ? controller_->rtt_sample_count() : 0;
+        const uint64_t loss_updates =
+            controller_ ? controller_->loss_update_count() : 0;
+        if (!static_content_network_critical) {
+          static_critical_rtt_run_.Reset();
+          static_critical_loss_run_.Reset();
         }
-        if (static_content_network_critical) {
-          static_critical_seen_ms_ = critical_now_ms;
-          // A sample counts only when the estimator produced a new critical
-          // measurement: an accepted RTT sample, or a loss rate computed from
-          // enough settled packets. Cached values never count, and a loss
-          // rate settled by a tick counts as much as one from a report.
-          const uint64_t rtt_samples =
-              controller_ ? controller_->rtt_sample_count() : 0;
-          const bool rtt_critical =
-              network_rtt_ms >= VideoAdaptationPolicy::kStaticContentCriticalRttMs &&
-              rtt_samples != static_critical_rtt_sample_;
-          const uint64_t loss_updates =
-              controller_ ? controller_->loss_update_count() : 0;
-          const bool loss_refreshed =
-              network_estimate.loss_rate_ratio >=
-                  VideoAdaptationPolicy::kStaticContentCriticalLossRate &&
-              loss_updates != static_critical_loss_update_;
-          if (rtt_critical || loss_refreshed) {
-            static_critical_loss_update_ = loss_updates;
-            static_critical_rtt_sample_ = rtt_samples;
-            if (static_critical_since_ms_ < 0)
-              static_critical_since_ms_ = critical_now_ms;
-            static_critical_sample_ms_ = critical_now_ms;
-            ++static_critical_estimates_;
-          }
-        } else {
-          static_critical_seen_ms_ = -1;
-          static_critical_since_ms_ = -1;
-          static_critical_estimates_ = 0;
-          static_critical_loss_update_ = 0;
-          static_critical_rtt_sample_ = 0;
-          static_critical_sample_ms_ = -1;
-        }
+        static_critical_rtt_run_.Observe(
+            rtt_samples,
+            network_rtt_ms >= VideoAdaptationPolicy::kStaticContentCriticalRttMs,
+            critical_now_ms);
+        static_critical_loss_run_.Observe(
+            loss_updates,
+            network_estimate.loss_rate_ratio >=
+                VideoAdaptationPolicy::kStaticContentCriticalLossRate,
+            critical_now_ms);
+        const int64_t sustain_ms =
+            DesktopTuning::Instance().Get().static_exit_sustain_ms;
         const bool static_content_network_critical_sustained =
-            VideoAdaptationPolicy::IsStaticContentNetworkCriticalSustained(
-                static_content_network_critical, static_critical_estimates_,
-                // Measured to the latest fresh sample: cached values on later
-                // ticks must not extend the run after feedback stops.
-                static_critical_since_ms_ < 0
-                    ? 0
-                    : static_critical_sample_ms_ - static_critical_since_ms_,
-                DesktopTuning::Instance().Get().static_exit_sustain_ms);
+            static_content_network_critical &&
+            (static_critical_rtt_run_.Sustained(sustain_ms) ||
+             static_critical_loss_run_.Sustained(sustain_ms));
         for (auto& [channel_name, context] : stream_senders_) {
           if (!has_recent_video_output(context) || !context->codec ||
               context->startup.limit.pixels) {

@@ -44,9 +44,6 @@ public:
   static constexpr int64_t kStaticContentMaxRttMs = 150;
   static constexpr float kStaticContentCriticalLossRate = 0.05f;
   static constexpr int64_t kStaticContentCriticalRttMs = 300;
-  // A still page leaves its hold only when the critical state persists.
-  static constexpr int kStaticContentCriticalMinEstimates = 2;
-  static constexpr int64_t kStaticContentCriticalSustainMs = 1000;
 
   // Ignore small bandwidth-estimate movements. A spatial downgrade is only
   // useful when the mapped area is at least 20% below the current area.
@@ -252,14 +249,6 @@ public:
 
   // |distinct_estimates| counts network estimates in the current critical run;
   // |critical_ms| is how long the run has lasted.
-  static bool IsStaticContentNetworkCriticalSustained(
-      bool critical, int distinct_estimates, int64_t critical_ms,
-      int64_t sustain_ms = kStaticContentCriticalSustainMs) {
-    return critical &&
-           distinct_estimates >= kStaticContentCriticalMinEstimates &&
-           critical_ms >= sustain_ms;
-  }
-
   static bool IsBandwidthMappingStable(int64_t now_ms,
                                        int64_t candidate_since_ms) {
     return candidate_since_ms > 0 && now_ms >= candidate_since_ms &&
