@@ -4314,9 +4314,12 @@ void IceTransportController::PostUpdates(webrtc::NetworkControlUpdate update) {
     video_network_estimate_ = update.target_rate->network_estimate;
   }
   UpdateFecProtection();
-  // Audio can start, stop or switch redundancy without a new GCC estimate.
-  if (!update.pacer_config && controller_ &&
-      applied_audio_reserve_bps_ != audio_reserve_bps_)
+  // UpdateFecProtection may have changed the allocation ceiling and applied
+  // its own pacer configuration; one computed before it would overwrite
+  // that. Rebuild it against the settled ceiling. Audio can also start,
+  // stop or switch redundancy without a new GCC estimate.
+  if (controller_ && (update.pacer_config ||
+                      applied_audio_reserve_bps_ != audio_reserve_bps_))
     update.pacer_config =
         controller_->GetPacingRates(webrtc_clock_->CurrentTime());
   if (update.pacer_config) ApplyPacerConfig(*update.pacer_config);
@@ -4385,16 +4388,19 @@ void IceTransportController::PostUpdates(webrtc::NetworkControlUpdate update) {
           // once enough packets settle, so small batches leave it stale.
           const bool rtt_critical =
               network_rtt_ms >= VideoAdaptationPolicy::kStaticContentCriticalRttMs;
+          const uint64_t loss_updates =
+              controller_ ? controller_->loss_update_count() : 0;
           const bool loss_refreshed =
               network_estimate.loss_rate_ratio >=
                   VideoAdaptationPolicy::kStaticContentCriticalLossRate &&
-              network_estimate.loss_rate_ratio != static_critical_loss_;
+              loss_updates != static_critical_loss_update_;
           if (cc_feedback_count_ != static_critical_feedback_ &&
               (rtt_critical || loss_refreshed)) {
             static_critical_feedback_ = cc_feedback_count_;
-            static_critical_loss_ = network_estimate.loss_rate_ratio;
+            static_critical_loss_update_ = loss_updates;
             if (static_critical_since_ms_ < 0)
               static_critical_since_ms_ = critical_now_ms;
+            static_critical_sample_ms_ = critical_now_ms;
             ++static_critical_estimates_;
           }
         } else {
@@ -4402,14 +4408,17 @@ void IceTransportController::PostUpdates(webrtc::NetworkControlUpdate update) {
           static_critical_since_ms_ = -1;
           static_critical_estimates_ = 0;
           static_critical_feedback_ = 0;
-          static_critical_loss_ = -1.0f;
+          static_critical_loss_update_ = 0;
+          static_critical_sample_ms_ = -1;
         }
         const bool static_content_network_critical_sustained =
             VideoAdaptationPolicy::IsStaticContentNetworkCriticalSustained(
                 static_content_network_critical, static_critical_estimates_,
+                // Measured to the latest fresh sample: cached values on later
+                // ticks must not extend the run after feedback stops.
                 static_critical_since_ms_ < 0
                     ? 0
-                    : critical_now_ms - static_critical_since_ms_,
+                    : static_critical_sample_ms_ - static_critical_since_ms_,
                 DesktopTuning::Instance().Get().static_exit_sustain_ms);
         for (auto& [channel_name, context] : stream_senders_) {
           if (!has_recent_video_output(context) || !context->codec ||

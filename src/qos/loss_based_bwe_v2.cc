@@ -119,6 +119,15 @@ void LossBasedBweV2::SetLossTolerance(const LossTolerance& tolerance) {
     max_hold_duration_ = tolerance.max_hold_duration;
     if (last_hold_info_.duration > max_hold_duration_)
       last_hold_info_.duration = max_hold_duration_;
+    // A shorter limit also ends a HOLD already in progress no later than
+    // the new limit from now.
+    if (last_send_time_most_recent_observation_.IsFinite() &&
+        last_hold_info_.timestamp.IsFinite()) {
+      const Timestamp latest_end =
+          last_send_time_most_recent_observation_ + max_hold_duration_;
+      if (last_hold_info_.timestamp > latest_end)
+        last_hold_info_.timestamp = latest_end;
+    }
   }
   if (tolerance.instant_upper_bound_balance.IsFinite() &&
       tolerance.instant_upper_bound_balance > DataRate::Zero()) {

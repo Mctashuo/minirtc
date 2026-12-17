@@ -2,6 +2,10 @@
 
 #include <sys/stat.h>
 
+#ifndef S_ISREG
+#define S_ISREG(m) (((m) & S_IFMT) == S_IFREG)
+#endif
+
 #include <algorithm>
 #include <cstdlib>
 #include <fstream>
@@ -94,8 +98,20 @@ void DesktopTuning::Poll(int64_t now_ms) {
   const std::string path = DefaultPath();
   if (path.empty()) return;
   struct stat info {};
-  const bool exists = ::stat(path.c_str(), &info) == 0;
-  const int64_t mtime = exists ? static_cast<int64_t>(info.st_mtime) : 0;
+  // Only a regular file: opening a FIFO would block the caller's queue.
+  const bool exists = ::stat(path.c_str(), &info) == 0 && S_ISREG(info.st_mode);
+  // Nanoseconds: two saves of equal size within one second still differ.
+#if defined(__APPLE__)
+  const int64_t mtime = exists ? int64_t(info.st_mtimespec.tv_sec) * 1'000'000'000 +
+                                     info.st_mtimespec.tv_nsec
+                               : 0;
+#elif defined(_WIN32)
+  const int64_t mtime = exists ? int64_t(info.st_mtime) * 1'000'000'000 : 0;
+#else
+  const int64_t mtime = exists ? int64_t(info.st_mtim.tv_sec) * 1'000'000'000 +
+                                     info.st_mtim.tv_nsec
+                               : 0;
+#endif
   const int64_t size = exists ? static_cast<int64_t>(info.st_size) : -1;
   if (exists == file_seen_ && mtime == file_mtime_ && size == file_size_) return;
   file_seen_ = exists;

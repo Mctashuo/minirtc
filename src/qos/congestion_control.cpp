@@ -461,6 +461,7 @@ void CongestionControl::UpdatePacketLoss(Timestamp at_time) {
       loss_tracker_.Advance(at_time, bandwidth_estimation_->round_trip_time());
   expected_packets_since_last_loss_update_ += sample.packets;
   lost_packets_since_last_loss_update_ += sample.lost;
+  settled_packets_total_ += sample.packets;
   const auto recent = loss_tracker_.recent();
   probe_controller_->SetTransportLossSample(recent.packets, recent.lost);
   if (at_time >= next_loss_update_ &&
@@ -477,6 +478,7 @@ void CongestionControl::UpdatePacketLoss(Timestamp at_time) {
     bandwidth_estimation_->UpdatePacketsLost(
         lost_packets_since_last_loss_update_,
         expected_packets_since_last_loss_update_, at_time);
+    ++loss_update_count_;
     expected_packets_since_last_loss_update_ = 0;
     lost_packets_since_last_loss_update_ = 0;
   }
@@ -1080,7 +1082,14 @@ void CongestionControl::MaybeTriggerOnNetworkChanged(
   burst_input.packets = loss_tracker_.recent().packets;
   burst_input.lost = loss_tracker_.recent().lost;
   const double previous_multiplier = burst_loss_pacing_.multiplier();
-  const bool pacing_multiplier_changed = burst_loss_pacing_.Update(burst_input);
+  // The recent window is evidence only when new packets settled into it;
+  // otherwise the same packets would refresh the clean period repeatedly.
+  const bool new_evidence = settled_packets_total_ != burst_evidence_packets_;
+  bool pacing_multiplier_changed = false;
+  if (new_evidence || !burst_input.applicable) {
+    burst_evidence_packets_ = settled_packets_total_;
+    pacing_multiplier_changed = burst_loss_pacing_.Update(burst_input);
+  }
   if (pacing_multiplier_changed) {
     LOG_INFO("Desktop pacing multiplier: {:.2f} -> {:.2f} settled_lost={} "
              "settled_packets={} target_bps={}",

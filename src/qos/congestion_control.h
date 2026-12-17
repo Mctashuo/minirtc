@@ -64,6 +64,8 @@ class CongestionControl {
   // Desktop video sends large bursty frames: pace them by loss feedback on
   // direct paths and bound how long a loss HOLD can pin the estimate.
   void SetScreenContent(bool screen_content);
+  // Increments each time a settled loss estimate is published.
+  uint64_t loss_update_count() const { return loss_update_count_; }
   // Applies field-test knobs to desktop video; returns a pacer configuration
   // when the pacer is already running.
   std::optional<PacerConfig> ApplyDesktopTuning(const DesktopTuningValues& tuning,
@@ -154,6 +156,11 @@ class CongestionControl {
   BurstLossPacingPolicy burst_loss_pacing_;
   bool screen_content_ = false;
   bool pace_at_cap_ = true;
+  // Packets settled by the loss tracker, and those already shown to the
+  // loss-driven pacing policy.
+  uint64_t settled_packets_total_ = 0;
+  uint64_t burst_evidence_packets_ = 0;
+  uint64_t loss_update_count_ = 0;
   DataRate max_total_allocated_ = DataRate::Zero();
   Timestamp last_summary_time_ = Timestamp::MinusInfinity();
   std::optional<BandwidthLimitedCause> last_probe_limited_cause_;

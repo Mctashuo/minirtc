@@ -682,7 +682,8 @@ class IceTransportController
   uint64_t cc_feedback_count_ = 0;  // Congestion-control feedback batches.
   uint64_t applied_tuning_generation_ = 0;
   uint64_t static_critical_feedback_ = 0;
-  float static_critical_loss_ = -1.0f;
+  uint64_t static_critical_loss_update_ = 0;
+  int64_t static_critical_sample_ms_ = -1;
   int64_t static_critical_since_ms_ = -1;
   int64_t static_critical_seen_ms_ = -1;
   int static_critical_estimates_ = 0;
