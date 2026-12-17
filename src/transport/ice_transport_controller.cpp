@@ -4334,6 +4334,7 @@ void IceTransportController::PostUpdates(webrtc::NetworkControlUpdate update) {
 
   // A stable estimate need not produce another target-rate notification.
   // Advance confirmation timers on regular controller ticks as well.
+  bool static_runs_observed = false;
   if (video_network_estimate_) {
     std::unique_lock lock(stream_senders_mutex_);
     if (!stream_senders_.empty()) {
@@ -4393,6 +4394,7 @@ void IceTransportController::PostUpdates(webrtc::NetworkControlUpdate update) {
             network_estimate.loss_rate_ratio >=
                 VideoAdaptationPolicy::kStaticContentCriticalLossRate,
             critical_now_ms);
+        static_runs_observed = true;
         const int64_t sustain_ms =
             DesktopTuning::Instance().Get().static_exit_sustain_ms;
         const bool static_content_network_critical_sustained =
@@ -4749,6 +4751,10 @@ void IceTransportController::PostUpdates(webrtc::NetworkControlUpdate update) {
       }
     }
     UpdateControlState();
+  }
+  if (!static_runs_observed && controller_) {
+    static_critical_rtt_run_.Discard(controller_->rtt_sample_count());
+    static_critical_loss_run_.Discard(controller_->loss_update_count());
   }
 
   // Stream activity can change while the network estimate stays constant.

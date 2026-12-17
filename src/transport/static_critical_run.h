@@ -34,6 +34,12 @@ struct StaticCriticalRun {
     last_ms = now_ms;
     ++samples;
   }
+  // Called while nothing is watched (no active video): measurements taken
+  // meanwhile must not count later under a resume-time timestamp.
+  void Discard(uint64_t current_sequence) {
+    sequence = current_sequence;
+    Reset();
+  }
   bool Sustained(int64_t sustain_ms) const {
     return since_ms >= 0 && samples >= kMinSamples && last_ms - since_ms >= sustain_ms;
   }

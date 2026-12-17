@@ -145,6 +145,13 @@ void TestStaticHoldExitNeedsPersistence() {
   gap.Observe(2, true, 2000);
   Expect(!gap.Sustained(kSustain), "a gap without measurements breaks the run");
 
+  Run paused;
+  paused.Observe(1, true, 0);
+  paused.Discard(2);  // a measurement arrived while video was paused
+  paused.Observe(2, true, 1900);
+  paused.Observe(3, true, 3100);
+  Expect(!paused.Sustained(kSustain), "a measurement from a pause does not count on resume");
+
   Run short_run;
   short_run.Observe(1, true, 0);
   short_run.Observe(2, true, 300);
