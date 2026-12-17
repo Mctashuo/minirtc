@@ -69,7 +69,9 @@ class CongestionControl {
   uint64_t loss_update_count() const {
     return bandwidth_estimation_->loss_report_count();
   }
-  uint64_t rtt_sample_count() const { return rtt_sample_count_; }
+  uint64_t rtt_sample_count() const {
+    return bandwidth_estimation_->rtt_sample_count();
+  }
   // Applies field-test knobs to desktop video; returns a pacer configuration
   // when the pacer is already running.
   std::optional<PacerConfig> ApplyDesktopTuning(const DesktopTuningValues& tuning,
@@ -166,7 +168,6 @@ class CongestionControl {
   // loss-driven pacing policy.
   uint64_t settled_packets_total_ = 0;
   uint64_t burst_evidence_packets_ = 0;
-  uint64_t rtt_sample_count_ = 0;
   DataRate max_total_allocated_ = DataRate::Zero();
   Timestamp last_summary_time_ = Timestamp::MinusInfinity();
   std::optional<BandwidthLimitedCause> last_probe_limited_cause_;

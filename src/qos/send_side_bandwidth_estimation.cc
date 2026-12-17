@@ -321,7 +321,10 @@ void SendSideBandwidthEstimation::UpdatePacketsLost(int64_t packets_lost,
 void SendSideBandwidthEstimation::UpdateRtt(TimeDelta rtt, Timestamp at_time) {
   // Update RTT if we were able to compute an RTT based on this RTCP.
   // FlexFEC doesn't send RTCP SR, which means we won't be able to compute RTT.
-  if (rtt > TimeDelta::Zero()) last_round_trip_time_ = rtt;
+  if (rtt > TimeDelta::Zero()) {
+    last_round_trip_time_ = rtt;
+    ++rtt_sample_count_;
+  }
 }
 
 void SendSideBandwidthEstimation::UpdateEstimate(Timestamp at_time) {

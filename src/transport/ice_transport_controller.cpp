@@ -4129,7 +4129,6 @@ void IceTransportController::OnCongestionControlFeedback(
     if (feedback_msg.has_value() && task_queue_cc_) {
       task_queue_cc_->PostTask([this, feedback_msg]() mutable {
         if (controller_ && feedback_msg->route_id == cc_route_id_) {
-          ++cc_feedback_count_;
           PostUpdates(
               controller_->OnTransportPacketsFeedback(feedback_msg.value()));
           UpdateCongestedState();
@@ -4383,9 +4382,10 @@ void IceTransportController::PostUpdates(webrtc::NetworkControlUpdate update) {
         }
         if (static_content_network_critical) {
           static_critical_seen_ms_ = critical_now_ms;
-          // A sample counts only when new feedback refreshed the critical
-          // value. Every batch measures RTT; the loss estimate moves only
-          // once enough packets settle, so small batches leave it stale.
+          // A sample counts only when the estimator produced a new critical
+          // measurement: an accepted RTT sample, or a loss rate computed from
+          // enough settled packets. Cached values never count, and a loss
+          // rate settled by a tick counts as much as one from a report.
           const uint64_t rtt_samples =
               controller_ ? controller_->rtt_sample_count() : 0;
           const bool rtt_critical =
@@ -4397,9 +4397,7 @@ void IceTransportController::PostUpdates(webrtc::NetworkControlUpdate update) {
               network_estimate.loss_rate_ratio >=
                   VideoAdaptationPolicy::kStaticContentCriticalLossRate &&
               loss_updates != static_critical_loss_update_;
-          if (cc_feedback_count_ != static_critical_feedback_ &&
-              (rtt_critical || loss_refreshed)) {
-            static_critical_feedback_ = cc_feedback_count_;
+          if (rtt_critical || loss_refreshed) {
             static_critical_loss_update_ = loss_updates;
             static_critical_rtt_sample_ = rtt_samples;
             if (static_critical_since_ms_ < 0)
@@ -4411,7 +4409,6 @@ void IceTransportController::PostUpdates(webrtc::NetworkControlUpdate update) {
           static_critical_seen_ms_ = -1;
           static_critical_since_ms_ = -1;
           static_critical_estimates_ = 0;
-          static_critical_feedback_ = 0;
           static_critical_loss_update_ = 0;
           static_critical_rtt_sample_ = 0;
           static_critical_sample_ms_ = -1;

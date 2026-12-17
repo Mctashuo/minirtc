@@ -213,9 +213,10 @@ void CongestionControl::UpdateStartupPacing(Timestamp now,
         bandwidth_estimation_->target_rate() >= start * 1.25)
       startup_pacing_limit_.reset();
   }
-  if (startup_pacing_limit_ != old_limit)
+  if (startup_pacing_limit_ != old_limit) {
     update->pacer_config = GetPacingRates(now);
     pacing_published_ = true;
+  }
 }
 
 NetworkControlUpdate CongestionControl::OnProcessInterval(ProcessInterval msg) {
@@ -568,7 +569,6 @@ NetworkControlUpdate CongestionControl::OnTransportPacketsFeedback(
   }
   if (min_propagation_rtt.IsFinite()) {
     bandwidth_estimation_->UpdateRtt(min_propagation_rtt, report.feedback_time);
-    ++rtt_sample_count_;
   }
   // Process ticks may settle pending losses, but only an actual transport
   // report refreshes the evidence required for relay probe continuation.

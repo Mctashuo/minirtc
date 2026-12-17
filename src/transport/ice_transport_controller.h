@@ -679,9 +679,7 @@ class IceTransportController
   int64_t fec_snapshot_ms_ = -1, fec_log_ms_ = -1;
   // Congestion-control queue only: persistence of the static-content
   // critical network state (see PostUpdates).
-  uint64_t cc_feedback_count_ = 0;  // Congestion-control feedback batches.
   uint64_t applied_tuning_generation_ = 0;
-  uint64_t static_critical_feedback_ = 0;
   uint64_t static_critical_loss_update_ = 0;
   uint64_t static_critical_rtt_sample_ = 0;
   int64_t static_critical_sample_ms_ = -1;
