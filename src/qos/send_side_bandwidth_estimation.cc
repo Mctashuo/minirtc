@@ -313,6 +313,7 @@ void SendSideBandwidthEstimation::UpdatePacketsLost(int64_t packets_lost,
     lost_packets_since_last_loss_update_ = 0;
     expected_packets_since_last_loss_update_ = 0;
     last_loss_packet_report_ = at_time;
+    ++loss_report_count_;
     UpdateEstimate(at_time);
   }
 }

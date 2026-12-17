@@ -30,7 +30,8 @@ struct DesktopTuningValues {
   int motion_floor_low_fps = 15;
   int motion_floor_low_kbps = 1500;
   // How long critical network conditions must persist to leave a still
-  // page's hold.
+  // page's hold. At most 3000: the existing 3 s non-candidate exit would
+  // pre-empt a longer value.
   int static_exit_sustain_ms = 1000;
 
   auto Tie() const {
@@ -47,8 +48,8 @@ class DesktopTuning {
  public:
   static DesktopTuning& Instance();
 
-  // Re-reads the file at most every two seconds, and only when its size or
-  // modification time changed. Thread-safe.
+  // Re-reads the file at most every two seconds and applies it when its
+  // contents changed. Thread-safe.
   void Poll(int64_t now_ms);
   DesktopTuningValues Get() const;
   // Increments whenever the effective values change.
@@ -66,8 +67,7 @@ class DesktopTuning {
   uint64_t generation_ = 0;
   int64_t next_check_ms_ = 0;
   bool file_seen_ = false;
-  int64_t file_mtime_ = 0;
-  int64_t file_size_ = -1;
+  std::string file_text_;
 };
 
 }  // namespace minirtc

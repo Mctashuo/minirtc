@@ -16,12 +16,14 @@
 #include "desktop_tuning.h"
 
 namespace {
-int QualityMotionFloor(int media_bps, int previous_fps) {
+// |max_fps| caps the tuned floors at the session rate, so the downward
+// hysteresis compares against a cadence the encoder can actually reach.
+int QualityMotionFloor(int media_bps, int previous_fps, int max_fps) {
   const auto t = minirtc::DesktopTuning::Instance().Get();
   minirtc::VideoAdaptationPolicy::MotionFloors floors;
-  floors.high_fps = t.motion_floor_high_fps;
+  floors.high_fps = std::min(t.motion_floor_high_fps, max_fps);
   floors.high_bps = t.motion_floor_high_kbps * 1000;
-  floors.low_fps = t.motion_floor_low_fps;
+  floors.low_fps = std::min(t.motion_floor_low_fps, max_fps);
   floors.low_bps = t.motion_floor_low_kbps * 1000;
   return minirtc::VideoAdaptationPolicy::QualityPriorityMotionFloor(media_bps,
                                                            previous_fps, floors);
@@ -218,7 +220,7 @@ int ResolutionAdapter::FrameRateForBudget(int media_bps, int width, int height,
   const int floor = std::min(video_frame_rate_,
       video_degradation_preference_ == MiniRtcVideoDegradationPreferenceBalanced
           ? VideoAdaptationPolicy::kBalancedFrameRate
-          : QualityMotionFloor(media_bps, previous_fps));
+          : QualityMotionFloor(media_bps, previous_fps, video_frame_rate_));
   // Small desktop changes can sustain up to 30 fps at low rates. Allow
   // another step on faster links only with most of the motion budget in
   // hand, so a scroll can fall back without a large burst.

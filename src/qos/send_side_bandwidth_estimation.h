@@ -89,6 +89,9 @@ class SendSideBandwidthEstimation {
   bool IsRttAboveLimit() const;
   uint8_t fraction_loss() const { return last_fraction_loss_; }
   TimeDelta round_trip_time() const { return last_round_trip_time_; }
+  // Increments each time a fraction-loss measurement is produced; reports
+  // with too few packets only accumulate and do not count.
+  uint64_t loss_report_count() const { return loss_report_count_; }
 
   DataRate GetEstimatedLinkCapacity() const;
   // Call periodically to update estimate.
@@ -170,6 +173,7 @@ class SendSideBandwidthEstimation {
   bool has_decreased_since_last_fraction_loss_;
   Timestamp last_loss_feedback_;
   Timestamp last_loss_packet_report_;
+  uint64_t loss_report_count_ = 0;
   uint8_t last_fraction_loss_;
   uint8_t last_logged_fraction_loss_;
   TimeDelta last_round_trip_time_;

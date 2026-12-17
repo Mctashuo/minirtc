@@ -167,6 +167,7 @@ NetworkControlUpdate CongestionControl::SetRelayPath(bool relay_path,
   MaybeTriggerOnNetworkChanged(&update, at_time);
   // Also publish when the new route happens to start at the previous target.
   update.pacer_config = GetPacingRates(at_time);
+  pacing_published_ = true;
   LOG_INFO(
       "Congestion-control route reset: path={} host_direct={} "
       "starting_bitrate_bps={}",
@@ -214,6 +215,7 @@ void CongestionControl::UpdateStartupPacing(Timestamp now,
   }
   if (startup_pacing_limit_ != old_limit)
     update->pacer_config = GetPacingRates(now);
+    pacing_published_ = true;
 }
 
 NetworkControlUpdate CongestionControl::OnProcessInterval(ProcessInterval msg) {
@@ -436,7 +438,9 @@ std::optional<PacerConfig> CongestionControl::SetMaxTotalAllocatedBitrate(
                              : DataRate::Zero();
   if (limit == max_total_allocated_) return std::nullopt;
   max_total_allocated_ = limit;
-  if (!first_feedback_received_) return std::nullopt;
+  // Once the pacer runs (a route reset configures it before any feedback),
+  // a new ceiling applies at once.
+  if (!pacing_published_) return std::nullopt;
   return GetPacingRates(at_time);
 }
 
@@ -452,7 +456,7 @@ std::optional<PacerConfig> CongestionControl::ApplyDesktopTuning(
   bandwidth_estimation_->SetLossTolerance(ScreenLossTolerance(tuning));
   burst_loss_pacing_.Configure(tuning.burst_pacing, tuning.burst_pacing_min);
   pace_at_cap_ = tuning.pace_at_cap;
-  if (!first_feedback_received_ || !at_time.IsFinite()) return std::nullopt;
+  if (!pacing_published_ || !at_time.IsFinite()) return std::nullopt;
   return GetPacingRates(at_time);
 }
 
@@ -478,7 +482,6 @@ void CongestionControl::UpdatePacketLoss(Timestamp at_time) {
     bandwidth_estimation_->UpdatePacketsLost(
         lost_packets_since_last_loss_update_,
         expected_packets_since_last_loss_update_, at_time);
-    ++loss_update_count_;
     expected_packets_since_last_loss_update_ = 0;
     lost_packets_since_last_loss_update_ = 0;
   }
@@ -565,6 +568,7 @@ NetworkControlUpdate CongestionControl::OnTransportPacketsFeedback(
   }
   if (min_propagation_rtt.IsFinite()) {
     bandwidth_estimation_->UpdateRtt(min_propagation_rtt, report.feedback_time);
+    ++rtt_sample_count_;
   }
   // Process ticks may settle pending losses, but only an actual transport
   // report refreshes the evidence required for relay probe continuation.
@@ -1152,9 +1156,11 @@ void CongestionControl::MaybeTriggerOnNetworkChanged(
     update->probe_cluster_configs.insert(update->probe_cluster_configs.end(),
                                          probes.begin(), probes.end());
     update->pacer_config = GetPacingRates(at_time);
+    pacing_published_ = true;
   } else if (lan_direct_changed || hold_changed || old_limit != alr_pacing_limit_ ||
              pacing_multiplier_changed) {
     update->pacer_config = GetPacingRates(at_time);
+    pacing_published_ = true;
   }
 }
 

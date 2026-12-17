@@ -683,6 +683,7 @@ class IceTransportController
   uint64_t applied_tuning_generation_ = 0;
   uint64_t static_critical_feedback_ = 0;
   uint64_t static_critical_loss_update_ = 0;
+  uint64_t static_critical_rtt_sample_ = 0;
   int64_t static_critical_sample_ms_ = -1;
   int64_t static_critical_since_ms_ = -1;
   int64_t static_critical_seen_ms_ = -1;

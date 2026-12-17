@@ -79,7 +79,7 @@ DesktopTuningValues DesktopTuning::Parse(const std::string& text,
     else if (key == "motion_floor_high_kbps") ok = set_int(&v.motion_floor_high_kbps, 100, 100000);
     else if (key == "motion_floor_low_fps") ok = set_int(&v.motion_floor_low_fps, 5, 60);
     else if (key == "motion_floor_low_kbps") ok = set_int(&v.motion_floor_low_kbps, 100, 100000);
-    else if (key == "static_exit_sustain_ms") ok = set_int(&v.static_exit_sustain_ms, 0, 10000);
+    else if (key == "static_exit_sustain_ms") ok = set_int(&v.static_exit_sustain_ms, 0, 3000);
     // Read by the capturer in the application.
     else if (key == "settle_refresh_first_ms" || key == "settle_refresh_second_ms") ok = true;
     log << (log.tellp() > 0 ? " " : "") << key << (ok ? "=" : "!=") << Trim(line.substr(eq + 1));
@@ -100,30 +100,17 @@ void DesktopTuning::Poll(int64_t now_ms) {
   struct stat info {};
   // Only a regular file: opening a FIFO would block the caller's queue.
   const bool exists = ::stat(path.c_str(), &info) == 0 && S_ISREG(info.st_mode);
-  // Nanoseconds: two saves of equal size within one second still differ.
-#if defined(__APPLE__)
-  const int64_t mtime = exists ? int64_t(info.st_mtimespec.tv_sec) * 1'000'000'000 +
-                                     info.st_mtimespec.tv_nsec
-                               : 0;
-#elif defined(_WIN32)
-  const int64_t mtime = exists ? int64_t(info.st_mtime) * 1'000'000'000 : 0;
-#else
-  const int64_t mtime = exists ? int64_t(info.st_mtim.tv_sec) * 1'000'000'000 +
-                                     info.st_mtim.tv_nsec
-                               : 0;
-#endif
-  const int64_t size = exists ? static_cast<int64_t>(info.st_size) : -1;
-  if (exists == file_seen_ && mtime == file_mtime_ && size == file_size_) return;
-  file_seen_ = exists;
-  file_mtime_ = mtime;
-  file_size_ = size;
   std::string text;
-  if (exists && size <= 64 * 1024) {
+  if (exists && info.st_size <= 64 * 1024) {
     std::ifstream input(path, std::ios::binary);
     std::ostringstream buffer;
     buffer << input.rdbuf();
     text = buffer.str();
   }
+  // Compare contents: timestamps can miss two equal-size saves in one tick.
+  if (exists == file_seen_ && text == file_text_) return;
+  file_seen_ = exists;
+  file_text_ = text;
   std::string applied;
   const DesktopTuningValues next = Parse(text, &applied);
   LOG_INFO("Desktop tuning file {}: {}", exists ? "read" : "absent",

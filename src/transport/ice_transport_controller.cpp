@@ -4386,8 +4386,11 @@ void IceTransportController::PostUpdates(webrtc::NetworkControlUpdate update) {
           // A sample counts only when new feedback refreshed the critical
           // value. Every batch measures RTT; the loss estimate moves only
           // once enough packets settle, so small batches leave it stale.
+          const uint64_t rtt_samples =
+              controller_ ? controller_->rtt_sample_count() : 0;
           const bool rtt_critical =
-              network_rtt_ms >= VideoAdaptationPolicy::kStaticContentCriticalRttMs;
+              network_rtt_ms >= VideoAdaptationPolicy::kStaticContentCriticalRttMs &&
+              rtt_samples != static_critical_rtt_sample_;
           const uint64_t loss_updates =
               controller_ ? controller_->loss_update_count() : 0;
           const bool loss_refreshed =
@@ -4398,6 +4401,7 @@ void IceTransportController::PostUpdates(webrtc::NetworkControlUpdate update) {
               (rtt_critical || loss_refreshed)) {
             static_critical_feedback_ = cc_feedback_count_;
             static_critical_loss_update_ = loss_updates;
+            static_critical_rtt_sample_ = rtt_samples;
             if (static_critical_since_ms_ < 0)
               static_critical_since_ms_ = critical_now_ms;
             static_critical_sample_ms_ = critical_now_ms;
@@ -4409,6 +4413,7 @@ void IceTransportController::PostUpdates(webrtc::NetworkControlUpdate update) {
           static_critical_estimates_ = 0;
           static_critical_feedback_ = 0;
           static_critical_loss_update_ = 0;
+          static_critical_rtt_sample_ = 0;
           static_critical_sample_ms_ = -1;
         }
         const bool static_content_network_critical_sustained =
